@@ -12,6 +12,7 @@ import { AppState, Transaction, UserProfile } from '../types';
 import { User } from 'firebase/auth';
 import { 
   batchUpsertTransactionsToSupabase, 
+  upsertTransactionToSupabase,
   syncFullAppStateToSupabase, 
   fetchTransactionsFromSupabase,
   upsertUserProfileToSupabase 
@@ -274,6 +275,323 @@ function classifyAndSetError(
 }
 
 /**
+ * In-flight & recently committed transaction registry.
+ * Prevents incoming Firestore onSnapshot events (which can fire with stale cache or before
+ * a debounced batch write completes) from overwriting or erasing newly created/edited records.
+ */
+const inFlightTransactionWrites = new Map<string, { tx: Transaction; timestamp: number; confirmed: boolean }>();
+const permanentlyDeletedTxIds = new Map<string, number>();
+const IN_FLIGHT_RETENTION_MS = 45000;
+
+export function registerInFlightTransaction(tx: Transaction, confirmed = false) {
+  if (!tx || !tx.id) return;
+  inFlightTransactionWrites.set(tx.id, {
+    tx: { ...tx },
+    timestamp: Date.now(),
+    confirmed
+  });
+}
+
+export function registerPermanentTransactionDeletion(txId: string) {
+  if (!txId) return;
+  inFlightTransactionWrites.delete(txId);
+  permanentlyDeletedTxIds.set(txId, Date.now());
+}
+
+/**
+ * Merges incoming remote Firestore transactions with any in-flight or recently written local transactions
+ * so that newly added or edited Due Money entries never disappear due to snapshot timing races.
+ */
+export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFallbackTxs?: Transaction[]): Transaction[] {
+  const now = Date.now();
+
+  // Prune expired permanent deletion tombstones
+  permanentlyDeletedTxIds.forEach((ts, id) => {
+    if (now - ts > IN_FLIGHT_RETENTION_MS) {
+      permanentlyDeletedTxIds.delete(id);
+    }
+  });
+
+  const mergedMap = new Map<string, Transaction>();
+
+  // 1. Seed with remote transactions (excluding any permanently deleted ones)
+  for (const rTx of remoteTxs || []) {
+    if (!rTx || !rTx.id) continue;
+    if (permanentlyDeletedTxIds.has(rTx.id)) continue;
+    mergedMap.set(rTx.id, rTx);
+  }
+
+  // 2. Overlay in-flight / recently committed local transactions
+  inFlightTransactionWrites.forEach((entry, txId) => {
+    if (permanentlyDeletedTxIds.has(txId)) {
+      inFlightTransactionWrites.delete(txId);
+      return;
+    }
+
+    const remoteMatch = mergedMap.get(txId);
+    const ageMs = now - entry.timestamp;
+
+    if (!remoteMatch) {
+      // Remote snapshot does not yet contain this newly added transaction -> keep it!
+      if (ageMs <= IN_FLIGHT_RETENTION_MS || !entry.confirmed) {
+        mergedMap.set(txId, entry.tx);
+      } else {
+        inFlightTransactionWrites.delete(txId);
+      }
+      return;
+    }
+
+    // Both exist: compare updatedAt timestamps or keep in-flight version if newer
+    const localUpdated = (entry.tx as any).updatedAt || (entry.tx as any).createdAt || '';
+    const remoteUpdated = (remoteMatch as any).updatedAt || (remoteMatch as any).createdAt || '';
+
+    if (ageMs <= IN_FLIGHT_RETENTION_MS) {
+      if (!remoteUpdated || (localUpdated && localUpdated >= remoteUpdated)) {
+        mergedMap.set(txId, entry.tx);
+      }
+    } else if (entry.confirmed) {
+      inFlightTransactionWrites.delete(txId);
+    }
+  });
+
+  // 3. Also protect any unconfirmed transactions in localFallbackTxs created within the last 45s
+  if (localFallbackTxs && localFallbackTxs.length > 0) {
+    for (const lTx of localFallbackTxs) {
+      if (!lTx || !lTx.id || permanentlyDeletedTxIds.has(lTx.id)) continue;
+      if (!mergedMap.has(lTx.id)) {
+        const createdIso = (lTx as any).createdAt || (lTx as any).updatedAt;
+        if (createdIso) {
+          const createdMs = new Date(createdIso).getTime();
+          if (!isNaN(createdMs) && now - createdMs <= IN_FLIGHT_RETENTION_MS) {
+            mergedMap.set(lTx.id, lTx);
+          }
+        }
+      }
+    }
+  }
+
+  const result = Array.from(mergedMap.values());
+  result.sort((a, b) => {
+    const createdA = (a as any).createdAt || (a as any).date || (a as any).dueDate || '';
+    const createdB = (b as any).createdAt || (b as any).date || (b as any).dueDate || '';
+    const timeDiff = new Date(createdB || 0).getTime() - new Date(createdA || 0).getTime();
+    if (timeDiff !== 0) return timeDiff;
+    const dateA = (a as any).date || (a as any).dueDate || '';
+    const dateB = (b as any).date || (b as any).dueDate || '';
+    return new Date(dateB || 0).getTime() - new Date(dateA || 0).getTime();
+  });
+
+  return result;
+}
+
+/**
+ * Computes a complete state signature covering every transaction's mutable fields
+ * so edits, status changes, penalty changes, reminder toggles, and soft deletes are never skipped.
+ */
+function computeStateHash(state: AppState): string {
+  const txSignature = (state.transactions || [])
+    .map((t) => {
+      const p = t as any;
+      return [
+        t.id,
+        t.type,
+        t.amount,
+        t.personName,
+        t.deleted ? 1 : 0,
+        p.status || '',
+        p.dueDate || p.date || '',
+        p.reason || p.purpose || '',
+        p.reminderStatus || '',
+        p.reminderFrequency || '',
+        p.nextReminderDate || '',
+        p.customReminderMessage || '',
+        p.penaltyConfig?.enabled ? `${p.penaltyConfig.type}:${p.penaltyConfig.value}:${p.penaltyConfig.frequency}` : '0',
+        p.updatedAt || ''
+      ].join(':');
+    })
+    .join('|');
+
+  return JSON.stringify({
+    txCount: state.transactions?.length || 0,
+    txSignature,
+    startingBalance: state.startingBalance,
+    customersCount: state.customers?.length || 0,
+    goalsCount: state.savingsGoals?.length || 0,
+    gullakCount: state.gullakEntries?.length || 0,
+    updatedAt: state.userProfile?.fullName || '',
+    reportEmail: state.reportSettings?.emailAddress || '',
+    emailSettingsEmail: state.emailSettings?.emailAddress || '',
+    reportSchedule: state.reportSettings?.schedule,
+    reportIncludePdf: state.reportSettings?.includePdf,
+    emailSettingsEnabled: state.emailSettings?.enabled,
+    faceUnlockEnabled: state.securitySettings?.faceUnlockEnabled,
+    biometricEnabled: state.securitySettings?.biometricEnabled,
+    registeredDevicesCount: state.securitySettings?.registeredDevices?.length || 0,
+    pinEnabled: state.securitySettings?.pinEnabled,
+  });
+}
+
+/**
+ * Persist state immediately to both primary and user-scoped localStorage keys.
+ */
+export function persistStateToLocalStorage(userId: string | undefined | null, state: AppState): boolean {
+  try {
+    const serialized = JSON.stringify(state);
+    localStorage.setItem('smart-ledger-data', serialized);
+    if (userId) {
+      localStorage.setItem(
+        `smart-ledger-cache-${userId}`,
+        JSON.stringify({ state, transactions: state.transactions })
+      );
+    }
+    return true;
+  } catch (e) {
+    console.error('[LocalStorage Persistence Error]', e);
+    return false;
+  }
+}
+
+/**
+ * Direct, immediate, database-confirmed write for a single transaction (e.g., Due Money / Pending entry).
+ * Writes immediately to localStorage, commits directly to Firestore (transactions + ledger collections),
+ * and synchronizes with Supabase if configured.
+ */
+export async function saveTransactionToDatabase(
+  userId: string | undefined | null,
+  tx: Transaction,
+  fullState?: AppState
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  if (!tx || !tx.id) {
+    return { success: false, persistedToCloud: false, error: 'Invalid transaction payload: missing ID.' };
+  }
+
+  // 1. Register in-flight immediately so no concurrent Firestore snapshot can erase this record
+  registerInFlightTransaction(tx, false);
+
+  // 2. Immediately persist to localStorage
+  if (fullState) {
+    persistStateToLocalStorage(userId, fullState);
+  } else {
+    try {
+      const existingRaw = localStorage.getItem('smart-ledger-data');
+      if (existingRaw) {
+        const parsed = JSON.parse(existingRaw) as AppState;
+        const existingTxs = parsed.transactions || [];
+        const existsIdx = existingTxs.findIndex((item) => item.id === tx.id);
+        const updatedTxs =
+          existsIdx >= 0
+            ? existingTxs.map((item) => (item.id === tx.id ? tx : item))
+            : [tx, ...existingTxs];
+        const updatedState = { ...parsed, transactions: updatedTxs };
+        persistStateToLocalStorage(userId, updatedState);
+      }
+    } catch (e) {
+      console.warn('[saveTransactionToDatabase] LocalStorage fallback update warning:', e);
+    }
+  }
+
+  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+
+  // If no user ID or offline, keep queued for cloud sync and confirm local persistence
+  if (!effectiveUserId) {
+    return { success: true, persistedToCloud: false };
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    setSyncStatus('offline');
+    if (fullState) {
+      queueManager.enqueue(effectiveUserId, fullState);
+    }
+    return { success: true, persistedToCloud: false };
+  }
+
+  // 3. Check Firebase Auth readiness
+  const readyUser = auth.currentUser || (await waitForAuthReady(3500));
+  if (!readyUser || readyUser.uid !== effectiveUserId) {
+    // Remembered device session without live Firebase Auth token: queue & keep in localStorage
+    if (getDeviceSession()) {
+      setSyncStatus('synced');
+      return { success: true, persistedToCloud: false };
+    }
+    return {
+      success: true,
+      persistedToCloud: false
+    };
+  }
+
+  setSyncStatus('syncing');
+
+  const commitDirectWrite = async () => {
+    const sanitizedTx = sanitizeForFirestore(tx);
+    const txDocRef = doc(db, 'users', effectiveUserId, 'transactions', tx.id);
+    const ledgerDocRef = doc(db, 'users', effectiveUserId, 'ledger', tx.id);
+
+    const batch = writeBatch(db);
+    batch.set(txDocRef, sanitizedTx, { merge: true });
+    batch.set(ledgerDocRef, sanitizedTx, { merge: true });
+    await batch.commit();
+  };
+
+  try {
+    await getValidIdToken(false);
+    await commitDirectWrite();
+
+    // Mark confirmed in in-flight registry with fresh timestamp
+    registerInFlightTransaction(tx, true);
+
+    // Sync to Supabase in background/parallel if configured
+    if (isSupabaseConfigured()) {
+      try {
+        await upsertTransactionToSupabase(tx, effectiveUserId);
+      } catch (sbErr) {
+        console.warn('[saveTransactionToDatabase] Supabase sync notice:', sbErr);
+      }
+    }
+
+    // Also enqueue full state so summary/app state doc remains in sync
+    if (fullState) {
+      queueManager.enqueue(effectiveUserId, fullState);
+    }
+
+    setSyncStatus('synced');
+    console.log(`[Firestore Direct Save] Confirmed transaction ${tx.id} (${tx.type}) saved permanently for user ${effectiveUserId}`);
+    return { success: true, persistedToCloud: true };
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'unauthenticated' || code === 'permission-denied') {
+      try {
+        const refreshed = await getValidIdToken(true);
+        if (refreshed) {
+          await commitDirectWrite();
+          registerInFlightTransaction(tx, true);
+          if (fullState) {
+            queueManager.enqueue(effectiveUserId, fullState);
+          }
+          setSyncStatus('synced');
+          return { success: true, persistedToCloud: true };
+        }
+      } catch (retryErr: any) {
+        err = retryErr;
+      }
+    }
+
+    console.error(`[Firestore Direct Save Error] Failed to commit transaction ${tx.id}:`, err);
+    classifyAndSetError(err, OperationType.WRITE, `users/${effectiveUserId}/transactions/${tx.id}`);
+
+    // Enqueue for background retry so data is still flushed automatically
+    if (fullState) {
+      queueManager.enqueue(effectiveUserId, fullState);
+    }
+
+    return {
+      success: false,
+      persistedToCloud: false,
+      error: err?.message || 'Database write failed. Please check your connection and try again.'
+    };
+  }
+}
+
+/**
  * Robust Sync Queue Manager with Exponential Backoff
  */
 class SyncQueueManager {
@@ -290,33 +608,25 @@ class SyncQueueManager {
       return;
     }
 
-    // 1. Save locally immediately (Zero data loss guarantee)
-    try {
-      localStorage.setItem('smart-ledger-data', JSON.stringify(state));
-      localStorage.setItem(`smart-ledger-cache-${userId}`, JSON.stringify({ state, transactions: state.transactions }));
-    } catch (e) {
-      console.warn('[Sync Queue] Local storage cache warning:', e);
+    // 1. Register all recent transactions in inFlightTransactionWrites & save locally immediately
+    for (const tx of state.transactions || []) {
+      if (tx && tx.id) {
+        const existing = inFlightTransactionWrites.get(tx.id);
+        if (!existing) {
+          const createdOrUpdated = (tx as any).updatedAt || (tx as any).createdAt;
+          if (createdOrUpdated && Date.now() - new Date(createdOrUpdated).getTime() < IN_FLIGHT_RETENTION_MS) {
+            registerInFlightTransaction(tx, false);
+          }
+        } else {
+          registerInFlightTransaction(tx, existing.confirmed);
+        }
+      }
     }
 
-    // Compute simple payload signature to avoid redundant uploads
-    const currentHash = JSON.stringify({
-      txCount: state.transactions?.length || 0,
-      startingBalance: state.startingBalance,
-      customersCount: state.customers?.length || 0,
-      goalsCount: state.savingsGoals?.length || 0,
-      gullakCount: state.gullakEntries?.length || 0,
-      lastTxId: state.transactions?.[0]?.id || '',
-      updatedAt: state.userProfile?.fullName || '',
-      reportEmail: state.reportSettings?.emailAddress || '',
-      emailSettingsEmail: state.emailSettings?.emailAddress || '',
-      reportSchedule: state.reportSettings?.schedule,
-      reportIncludePdf: state.reportSettings?.includePdf,
-      emailSettingsEnabled: state.emailSettings?.enabled,
-      faceUnlockEnabled: state.securitySettings?.faceUnlockEnabled,
-      biometricEnabled: state.securitySettings?.biometricEnabled,
-      registeredDevicesCount: state.securitySettings?.registeredDevices?.length || 0,
-      pinEnabled: state.securitySettings?.pinEnabled,
-    });
+    persistStateToLocalStorage(userId, state);
+
+    // 2. Compute comprehensive payload signature to detect any transaction field mutation
+    const currentHash = computeStateHash(state);
 
     if (currentHash === this.lastSyncedHash && !this.pendingState) {
       return;
@@ -324,11 +634,11 @@ class SyncQueueManager {
 
     this.pendingState = { userId, state };
 
-    // Debounce writes by 400ms to coalesce rapid user interactions
+    // Debounce writes by 250ms to coalesce rapid user interactions while minimizing window
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.processQueue();
-    }, 400);
+    }, 250);
   }
 
   public triggerFlush() {
@@ -347,10 +657,14 @@ class SyncQueueManager {
       return;
     }
 
+    // Capture the exact pendingState reference we are processing so concurrent enqueue() calls are never lost
+    const snapshotBeingProcessed = this.pendingState;
+    const { userId, state } = snapshotBeingProcessed;
+
     // Wait for Firebase Auth to finish hydrating before checking currentUser
     const readyUser = auth.currentUser || (await waitForAuthReady(4000));
 
-    if (!readyUser || readyUser.uid !== this.pendingState.userId) {
+    if (!readyUser || readyUser.uid !== userId) {
       // If user has a valid local device session, data is already persisted in localStorage;
       // do not set false 'auth_error'!
       if (getDeviceSession()) {
@@ -365,7 +679,6 @@ class SyncQueueManager {
     this.isProcessing = true;
     setSyncStatus('syncing');
 
-    const { userId, state } = this.pendingState;
     console.log(`[Sync Queue] Processing batch for user ${userId}. Tx count: ${state.transactions?.length || 0}`);
 
     try {
@@ -402,6 +715,13 @@ class SyncQueueManager {
         await batch.commit();
       }
 
+      // Mark all synced transactions as confirmed in the in-flight registry
+      for (const tx of txs) {
+        if (tx && tx.id && inFlightTransactionWrites.has(tx.id)) {
+          registerInFlightTransaction(tx, true);
+        }
+      }
+
       // 2. Synchronize App State Document
       const stateToSave = sanitizeForFirestore({ ...state });
       delete (stateToSave as any).transactions;
@@ -425,26 +745,12 @@ class SyncQueueManager {
 
       // Successful completion
       console.log(`[Firebase Sync] Successfully synchronized all ledger data for user ${userId}`);
-      this.lastSyncedHash = JSON.stringify({
-        txCount: state.transactions?.length || 0,
-        startingBalance: state.startingBalance,
-        customersCount: state.customers?.length || 0,
-        goalsCount: state.savingsGoals?.length || 0,
-        gullakCount: state.gullakEntries?.length || 0,
-        lastTxId: state.transactions?.[0]?.id || '',
-        updatedAt: state.userProfile?.fullName || '',
-        reportEmail: state.reportSettings?.emailAddress || '',
-        emailSettingsEmail: state.emailSettings?.emailAddress || '',
-        reportSchedule: state.reportSettings?.schedule,
-        reportIncludePdf: state.reportSettings?.includePdf,
-        emailSettingsEnabled: state.emailSettings?.enabled,
-        faceUnlockEnabled: state.securitySettings?.faceUnlockEnabled,
-        biometricEnabled: state.securitySettings?.biometricEnabled,
-        registeredDevicesCount: state.securitySettings?.registeredDevices?.length || 0,
-        pinEnabled: state.securitySettings?.pinEnabled,
-      });
+      this.lastSyncedHash = computeStateHash(state);
 
-      this.pendingState = null;
+      // Only clear pendingState if no newer state was enqueued while we were awaiting Firestore/Supabase
+      if (this.pendingState === snapshotBeingProcessed) {
+        this.pendingState = null;
+      }
       this.retryAttempt = 0;
       setSyncStatus('synced');
     } catch (err: any) {
@@ -469,6 +775,10 @@ class SyncQueueManager {
       }, backoffMs);
     } finally {
       this.isProcessing = false;
+      // If a newer state was enqueued while this batch was in flight and no retry timer is pending, process it immediately
+      if (this.pendingState && this.retryAttempt === 0) {
+        setTimeout(() => this.processQueue(), 50);
+      }
     }
   }
 }
@@ -491,7 +801,7 @@ export async function fetchUserState(userId: string): Promise<{ state: Partial<A
         setSyncStatus(navigator.onLine ? 'synced' : 'offline');
         return {
           state: parsed.state || {},
-          transactions: parsed.transactions || [],
+          transactions: mergeWithInFlightTransactions(parsed.transactions || []),
         };
       }
     } catch {}
@@ -508,13 +818,8 @@ export async function fetchUserState(userId: string): Promise<{ state: Partial<A
     ]);
 
     const stateData = stateSnap.exists() ? (stateSnap.data() as Partial<AppState>) : {};
-    const transactions = txSnap.docs.map(d => d.data() as Transaction);
-    
-    transactions.sort((a, b) => {
-      const dateA = (a as any).date || (a as any).dueDate || '';
-      const dateB = (b as any).date || (b as any).dueDate || '';
-      return new Date(dateB || 0).getTime() - new Date(dateA || 0).getTime();
-    });
+    const rawTransactions = txSnap.docs.map(d => d.data() as Transaction);
+    const transactions = mergeWithInFlightTransactions(rawTransactions);
 
     console.log('[Firestore Direct Fetch] Success. State loaded:', stateSnap.exists(), 'Tx count:', transactions.length);
     setSyncStatus(navigator.onLine ? 'synced' : 'offline');
@@ -584,10 +889,13 @@ export const subscribeToState = (
 
   const notifyUpdate = () => {
     if (isDisposed) return;
-    console.log('[Firestore Read] Dispatching remote state update. State doc loaded:', isInitialStateLoaded, 'Tx count:', currentTransactions.length);
+    // Merge remote snapshot transactions with any in-flight/recently committed local transactions
+    // so a snapshot firing before a write settles can NEVER wipe out newly created Due Money entries
+    const safeTransactions = mergeWithInFlightTransactions(currentTransactions);
+    console.log('[Firestore Read] Dispatching remote state update. State doc loaded:', isInitialStateLoaded, 'Tx count:', safeTransactions.length);
     const mergedState: Partial<AppState> = {
       ...(currentState || {}),
-      transactions: currentTransactions
+      transactions: safeTransactions
     };
     
     try {
@@ -689,12 +997,7 @@ export const subscribeToState = (
         reconnectAttempts = 0;
         console.log('[Firestore Read] Transactions snapshot received. Count:', snapshot.docs.length, 'fromCache:', snapshot.metadata.fromCache);
         currentTransactions = snapshot.docs.map((d) => d.data() as Transaction);
-        // Sort newest first
-        currentTransactions.sort((a, b) => {
-          const dateA = (a as any).date || (a as any).dueDate || '';
-          const dateB = (b as any).date || (b as any).dueDate || '';
-          return new Date(dateB || 0).getTime() - new Date(dateA || 0).getTime();
-        });
+        currentTransactions = mergeWithInFlightTransactions(currentTransactions);
         isInitialTxLoaded = true;
         if (isInitialStateLoaded) {
           notifyUpdate();

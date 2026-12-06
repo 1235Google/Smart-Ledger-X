@@ -93,8 +93,11 @@ export default function AdminPending() {
     .filter((tx: any) => tx.pendingType === 'payable' || tx.flowType === 'sent' || tx.type === 'sent')
     .reduce((sum, tx) => sum + (tx.amount || 0), 0);
 
-  const handleAdd = (e: React.FormEvent) => {
+  const [isSavingAdminPending, setIsSavingAdminPending] = useState(false);
+
+  const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingAdminPending) return;
     setFormError('');
 
     if (!formName.trim()) {
@@ -107,8 +110,9 @@ export default function AdminPending() {
       return;
     }
 
+    setIsSavingAdminPending(true);
     try {
-      addPendingMoney({
+      await addPendingMoney({
         personName: formName.trim(),
         amount: num,
         phoneNumber: formPhone.trim(),
@@ -124,7 +128,10 @@ export default function AdminPending() {
       setFormPhone('');
       setFormNote('');
     } catch (err: any) {
+      setFormError(err?.message || 'Failed to save pending payment.');
       showError('Error', err?.message || 'Failed to save pending payment.');
+    } finally {
+      setIsSavingAdminPending(false);
     }
   };
 

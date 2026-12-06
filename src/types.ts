@@ -8,6 +8,8 @@ export interface ReceivedMoney {
   date: string;
   purpose: string;
   invoiceNumber?: string;
+  createdAt?: string;
+  updatedAt?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -22,6 +24,8 @@ export interface SentMoney {
   date: string;
   purpose: string;
   invoiceNumber?: string;
+  createdAt?: string;
+  updatedAt?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -51,6 +55,8 @@ export interface PendingMoney {
   penaltyIncluded?: boolean;
   aiTone?: 'friendly' | 'professional' | 'strict' | 'formal';
   customReminderMessage?: string;
+  createdAt?: string;
+  updatedAt?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;

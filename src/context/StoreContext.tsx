@@ -5,7 +5,7 @@ import { calculateProgress, ACHIEVEMENTS } from '../lib/achievements';
 import { DEFAULT_REMINDER_TEMPLATE } from '../lib/utils';
 import { auth, ensureAuthPersistence, waitForAuthReady, getValidIdToken, subscribeToTokenRefresh } from '../lib/firebase';
 import { onAuthStateChanged, User, signOut, setPersistence, browserLocalPersistence } from 'firebase/auth';
-import { subscribeToState, queueStateSync, migrateLocalDataToCloud, syncUserProfile, fetchUserState, setSyncStatus } from "../lib/cloudSync";
+import { subscribeToState, queueStateSync, migrateLocalDataToCloud, syncUserProfile, fetchUserState, setSyncStatus, saveTransactionToDatabase, mergeWithInFlightTransactions, registerInFlightTransaction, registerPermanentTransactionDeletion, persistStateToLocalStorage } from "../lib/cloudSync";
 import { createNotification } from '../lib/notificationService';
 import { systemModeService } from '../lib/systemModeService';
 import { 
@@ -66,7 +66,7 @@ interface StoreContextType extends AppState {
   deleteCustomer: (id: string) => void;
   addReceivedMoney: (entry: Omit<ReceivedMoney, 'id' | 'type'>) => void;
   addSentMoney: (entry: Omit<SentMoney, 'id' | 'type'>) => void;
-  addPendingMoney: (entry: Omit<PendingMoney, 'id' | 'type' | 'status' | 'nextReminderDate' | 'reminderStatus'>) => void;
+  addPendingMoney: (entry: Omit<PendingMoney, 'id' | 'type' | 'status' | 'nextReminderDate' | 'reminderStatus'>) => Promise<PendingMoney>;
   markAsReceived: (id: string) => void;
   deleteTransaction: (id: string) => void;
   restoreTransaction: (id: string) => void;
@@ -517,7 +517,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               if (!isSubscribed) return;
               isRemoteUpdateRef.current = true;
               setState((prev) => {
-                const base = { ...defaultState, ...prev, ...newState };
+                const safeTransactions = mergeWithInFlightTransactions(
+                  newState.transactions || [],
+                  prev.transactions || []
+                );
+                const base = { ...defaultState, ...prev, ...newState, transactions: safeTransactions };
                 const updatedProfile = {
                   ...base.userProfile,
                   email: user.email || newState.userProfile?.email || prev.userProfile?.email || '',
@@ -526,6 +530,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 };
                 const merged: AppState = { ...base, userProfile: updatedProfile };
                 prevStateRef.current = merged;
+                persistStateToLocalStorage(user.uid, merged);
                 return merged;
               });
               setDataStatus('success');
@@ -683,19 +688,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     // Only queue sync if auth & data have initialized and this was a user-initiated change
     if (isDataLoaded && dataStatus === 'success') {
-      try {
-        localStorage.setItem('smart-ledger-data', JSON.stringify(state));
-        if (currentUser?.uid) {
-          localStorage.setItem(`smart-ledger-cache-${currentUser.uid}`, JSON.stringify({ state, transactions: state.transactions }));
-        }
-      } catch (e) {}
+      const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+      persistStateToLocalStorage(effectiveUid, state);
 
       if (isRemoteUpdateRef.current) {
         // Prevent echo cycle from remote Firestore update or local cache hydration
         isRemoteUpdateRef.current = false;
-      } else if (isAuthReady && isAuthenticated && currentUser && auth.currentUser) {
-        // Only enqueue remote Firestore sync when Firebase Auth user is ready
-        queueStateSync(currentUser.uid, state);
+      } else if (isAuthReady && isAuthenticated && effectiveUid) {
+        // Enqueue remote Firestore sync
+        queueStateSync(effectiveUid, state);
       }
       prevStateRef.current = state;
     }
@@ -1322,12 +1323,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const addReceivedMoney = (entry: Omit<ReceivedMoney, 'id' | 'type'>) => {
     if (!ensureWritable()) return;
+    const nowIso = new Date().toISOString();
     const newTx: ReceivedMoney = {
       ...entry,
       id: crypto.randomUUID(),
       type: 'received',
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
-    setState(prev => ({ ...prev, transactions: [newTx, ...prev.transactions] }));
+    registerInFlightTransaction(newTx, false);
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      const nextState: AppState = { ...prev, transactions: [newTx, ...(prev.transactions || [])] };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      saveTransactionToDatabase(effectiveUid, newTx, nextState).catch(err => {
+        console.error('[StoreContext] Background save for ReceivedMoney error:', err);
+      });
+      return nextState;
+    });
     createNotification({
       title: 'Income Added',
       message: `Received ₹${Number(entry.amount).toLocaleString()} from ${entry.personName}`,
@@ -1346,87 +1359,201 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     // Deprecated: Money out functionality removed from project
   };
 
-  const addPendingMoney = (entry: Omit<PendingMoney, 'id' | 'type' | 'status' | 'nextReminderDate' | 'reminderStatus'>) => {
-    if (!ensureWritable()) return;
+  const addPendingMoney = async (entry: Omit<PendingMoney, 'id' | 'type' | 'status' | 'nextReminderDate' | 'reminderStatus'>): Promise<PendingMoney> => {
+    if (!ensureWritable()) {
+      throw new Error('System is currently in read-only mode. Cannot add new pending entries.');
+    }
+
+    const trimmedPerson = (entry.personName || '').trim();
+    const numericAmount = Number(entry.amount);
+    if (!trimmedPerson) {
+      throw new Error('Debtor / Person name is required.');
+    }
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      throw new Error('Please enter a valid positive amount.');
+    }
+    if (!entry.dueDate) {
+      throw new Error('Due date is required.');
+    }
+
+    const nowIso = new Date().toISOString();
     const newTx: PendingMoney = {
       ...entry,
+      personName: trimmedPerson,
+      amount: numericAmount,
+      reason: (entry.reason || '').trim(),
       id: crypto.randomUUID(),
       type: 'pending',
       status: 'pending',
       reminderStatus: 'active',
-      nextReminderDate: entry.dueDate || new Date().toISOString().split('T')[0],
+      nextReminderDate: entry.dueDate || nowIso.split('T')[0],
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
-    setState(prev => ({ ...prev, transactions: [newTx, ...prev.transactions] }));
+
+    // Register in-flight BEFORE updating state so no concurrent snapshot listener can overwrite it
+    registerInFlightTransaction(newTx, false);
+
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    let nextStateSnapshot: AppState | undefined;
+
+    setState(prev => {
+      const existing = (prev.transactions || []).filter(t => t.id !== newTx.id);
+      const nextState: AppState = {
+        ...prev,
+        transactions: [newTx, ...existing]
+      };
+      nextStateSnapshot = nextState;
+      persistStateToLocalStorage(effectiveUid, nextState);
+      return nextState;
+    });
+
+    // Wait for permanent database confirmation (Firestore + Supabase + LocalStorage)
+    const saveResult = await saveTransactionToDatabase(effectiveUid, newTx, nextStateSnapshot);
+    if (!saveResult.success) {
+      // Roll back optimistic state on hard database rejection so UI stays truthful and form keeps user's input
+      setState(prev => {
+        const rolledBack: AppState = {
+          ...prev,
+          transactions: (prev.transactions || []).filter(t => t.id !== newTx.id)
+        };
+        persistStateToLocalStorage(effectiveUid, rolledBack);
+        return rolledBack;
+      });
+      throw new Error(saveResult.error || 'Failed to save Due Money entry to the database.');
+    }
+
     createNotification({
       title: 'Pending Payment Created',
-      message: `Pending payment of ₹${Number(entry.amount).toLocaleString()} created for ${entry.personName}`,
+      message: `Pending payment of ₹${Number(newTx.amount).toLocaleString()} created for ${newTx.personName}`,
       type: 'pending_created',
       referenceId: newTx.id
     });
+
+    return newTx;
   };
 
   const toggleReminderStatus = (id: string) => {
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modifiedTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
         if (t.id === id && t.type === 'pending') {
-          return { ...t, reminderStatus: t.reminderStatus === 'active' ? 'paused' : 'active' };
+          const updated: PendingMoney = {
+            ...t,
+            reminderStatus: t.reminderStatus === 'active' ? 'paused' : 'active',
+            updatedAt: nowIso
+          };
+          modifiedTx = updated;
+          registerInFlightTransaction(updated, false);
+          return updated;
         }
         return t;
-      })
-    }));
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (modifiedTx) {
+        saveTransactionToDatabase(effectiveUid, modifiedTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
   };
 
   const updateReminderFrequency = (id: string, frequency: PendingMoney['reminderFrequency']) => {
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modifiedTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
         if (t.id === id && t.type === 'pending') {
-          return { ...t, reminderFrequency: frequency };
+          const updated: PendingMoney = {
+            ...t,
+            reminderFrequency: frequency,
+            updatedAt: nowIso
+          };
+          modifiedTx = updated;
+          registerInFlightTransaction(updated, false);
+          return updated;
         }
         return t;
-      })
-    }));
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (modifiedTx) {
+        saveTransactionToDatabase(effectiveUid, modifiedTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
   };
 
   const advanceReminderDate = (id: string) => {
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modifiedTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
         if (t.id === id && t.type === 'pending') {
-          return { ...t, nextReminderDate: calculateNextDate(t.nextReminderDate, t.reminderFrequency) };
+          const updated: PendingMoney = {
+            ...t,
+            nextReminderDate: calculateNextDate(t.nextReminderDate, t.reminderFrequency),
+            updatedAt: nowIso
+          };
+          modifiedTx = updated;
+          registerInFlightTransaction(updated, false);
+          return updated;
         }
         return t;
-      })
-    }));
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (modifiedTx) {
+        saveTransactionToDatabase(effectiveUid, modifiedTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
   };
 
   const markAsReceived = (id: string) => {
     if (!ensureWritable()) return;
     let targetTx: PendingMoney | undefined;
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+
     setState(prev => {
       const tx = prev.transactions.find(t => t.id === id);
       if (!tx || tx.type !== 'pending') return prev;
       targetTx = tx;
 
-      const updatedTx: PendingMoney = { ...tx, status: 'completed' };
+      const updatedTx: PendingMoney = { ...tx, status: 'completed', updatedAt: nowIso };
       
       const newReceived: ReceivedMoney = {
         id: crypto.randomUUID(),
         type: 'received',
         personName: tx.personName,
         amount: tx.amount,
-        date: new Date().toISOString().split('T')[0],
+        date: nowIso.split('T')[0],
         purpose: `Settled: ${tx.reason}`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
-      return {
+      registerInFlightTransaction(updatedTx, false);
+      registerInFlightTransaction(newReceived, false);
+
+      const nextState: AppState = {
         ...prev,
         transactions: [
           newReceived,
           ...prev.transactions.map(t => t.id === id ? updatedTx : t)
         ]
       };
+
+      persistStateToLocalStorage(effectiveUid, nextState);
+      saveTransactionToDatabase(effectiveUid, updatedTx, nextState).catch(() => {});
+      saveTransactionToDatabase(effectiveUid, newReceived, nextState).catch(() => {});
+
+      return nextState;
     });
     if (targetTx) {
       createNotification({
@@ -1440,16 +1567,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const deleteTransaction = (id: string) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => t.id === id ? {
-        ...t,
-        deleted: true,
-        deletedAt: new Date().toISOString(),
-        deletedBy: currentUser?.uid || 'local_user',
-        purgeAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
-      } as Transaction : t)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let deletedTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
+        if (t.id === id) {
+          const softDeleted = {
+            ...t,
+            deleted: true,
+            deletedAt: nowIso,
+            deletedBy: currentUser?.uid || 'local_user',
+            purgeAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+            updatedAt: nowIso,
+          } as Transaction;
+          deletedTx = softDeleted;
+          registerInFlightTransaction(softDeleted, false);
+          return softDeleted;
+        }
+        return t;
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (deletedTx) {
+        saveTransactionToDatabase(effectiveUid, deletedTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
     createNotification({
       title: 'Transaction Deleted',
       message: 'Transaction moved to recycle bin',
@@ -1460,32 +1604,65 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const restoreTransaction = (id: string) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let restoredTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
         if (t.id === id) {
           const { deleted, deletedAt, deletedBy, purgeAfter, ...rest } = t;
-          return rest as Transaction;
+          const restored = { ...rest, updatedAt: nowIso } as Transaction;
+          restoredTx = restored;
+          registerInFlightTransaction(restored, false);
+          return restored;
         }
         return t;
-      })
-    }));
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (restoredTx) {
+        saveTransactionToDatabase(effectiveUid, restoredTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
   };
 
   const permanentDeleteTransaction = (id: string) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.filter(t => t.id !== id)
-    }));
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    registerPermanentTransactionDeletion(id);
+    setState(prev => {
+      const nextState: AppState = {
+        ...prev,
+        transactions: prev.transactions.filter(t => t.id !== id)
+      };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      return nextState;
+    });
   };
 
   const updateTransaction = (id: string, updated: Partial<Transaction>) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      transactions: prev.transactions.map(t => t.id === id ? { ...t, ...updated } as Transaction : t)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modifiedTx: Transaction | null = null;
+      const updatedTxs = prev.transactions.map(t => {
+        if (t.id === id) {
+          const merged = { ...t, ...updated, updatedAt: nowIso } as Transaction;
+          modifiedTx = merged;
+          registerInFlightTransaction(merged, false);
+          return merged;
+        }
+        return t;
+      });
+      const nextState: AppState = { ...prev, transactions: updatedTxs };
+      persistStateToLocalStorage(effectiveUid, nextState);
+      if (modifiedTx) {
+        saveTransactionToDatabase(effectiveUid, modifiedTx, nextState).catch(() => {});
+      }
+      return nextState;
+    });
     createNotification({
       title: 'Transaction Edited',
       message: 'Transaction details updated in ledger',

@@ -525,36 +525,82 @@ export default function PendingPayments() {
     };
   }, [transactions]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const [isSavingEntry, setIsSavingEntry] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!personName || !amount || !dueDate || !reason) return;
+    if (isSavingEntry) return;
 
-    addPendingMoney({
-      personName: formatName(personName),
-      phoneNumber,
-      email,
-      amount: Number(amount),
-      dueDate,
-      reason,
-      reminderFrequency,
-      penaltyEnabled,
-      penaltyType: penaltyEnabled ? penaltyType : undefined,
-      penaltyValue: penaltyEnabled ? Number(penaltyValue) : undefined,
-      gracePeriod: Number(gracePeriod),
-      aiTone,
-    });
+    setFormError(null);
 
-    setPersonName('');
-    setAmount('');
-    setDueDate('');
-    setReason('');
-    setPhoneNumber('');
-    setEmail('');
-    setReminderFrequency('once');
-    setPenaltyEnabled(false);
-    setPenaltyValue('');
-    setGracePeriod('3');
-    setAiTone('friendly');
+    const trimmedPerson = personName.trim();
+    const trimmedReason = reason.trim();
+    const numericAmount = Number(amount);
+
+    if (!trimmedPerson) {
+      setFormError('Please enter a valid person or debtor name.');
+      return;
+    }
+    if (!amount || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      setFormError('Please enter a valid positive amount.');
+      return;
+    }
+    if (!dueDate) {
+      setFormError('Please select a due date.');
+      return;
+    }
+    if (!trimmedReason) {
+      setFormError('Please enter a reason or note for this due payment.');
+      return;
+    }
+    if (penaltyEnabled) {
+      const numericPenalty = Number(penaltyValue);
+      if (!penaltyValue || !Number.isFinite(numericPenalty) || numericPenalty <= 0) {
+        setFormError('Please enter a valid positive late penalty value.');
+        return;
+      }
+    }
+
+    setIsSavingEntry(true);
+
+    try {
+      await addPendingMoney({
+        personName: formatName(trimmedPerson),
+        phoneNumber: phoneNumber.trim(),
+        email: email.trim(),
+        amount: numericAmount,
+        dueDate,
+        reason: trimmedReason,
+        reminderFrequency,
+        penaltyEnabled,
+        penaltyType: penaltyEnabled ? penaltyType : undefined,
+        penaltyValue: penaltyEnabled ? Number(penaltyValue) : undefined,
+        gracePeriod: Number(gracePeriod) || 0,
+        aiTone,
+      });
+
+      // Only clear form and show success toast AFTER database confirmation
+      setPersonName('');
+      setAmount('');
+      setDueDate('');
+      setReason('');
+      setPhoneNumber('');
+      setEmail('');
+      setReminderFrequency('once');
+      setPenaltyEnabled(false);
+      setPenaltyValue('');
+      setGracePeriod('3');
+      setAiTone('friendly');
+
+      setToastMessage('Due money entry saved permanently.');
+      setTimeout(() => setToastMessage(null), 3000);
+    } catch (err: any) {
+      console.error('[PendingPayments] Failed to save pending entry:', err);
+      setFormError(err?.message || 'Failed to save pending entry. Your entered data has been preserved—please try again.');
+    } finally {
+      setIsSavingEntry(false);
+    }
   };
 
   const [isGeneratingAiMessage, setIsGeneratingAiMessage] = useState(false);
@@ -947,12 +993,29 @@ export default function PendingPayments() {
                 </div>
               </div>
 
+              {formError && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-medium flex items-start gap-2">
+                  <AlertTriangle size={15} className="shrink-0 mt-0.5" />
+                  <span>{formError}</span>
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="w-full mt-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold min-h-[48px] rounded-xl transition-all flex items-center justify-center gap-2 text-sm shadow-lg shadow-blue-600/30"
+                disabled={isSavingEntry}
+                className="w-full mt-4 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-600/50 disabled:cursor-not-allowed text-white font-semibold min-h-[48px] rounded-xl transition-all flex items-center justify-center gap-2 text-sm shadow-lg shadow-blue-600/30"
               >
-                <Plus size={18} />
-                Add Pending Payment
+                {isSavingEntry ? (
+                  <>
+                    <Loader2 size={18} className="animate-spin" />
+                    Saving to Ledger...
+                  </>
+                ) : (
+                  <>
+                    <Plus size={18} />
+                    Add Pending Payment
+                  </>
+                )}
               </button>
             </form>
           </motion.div>

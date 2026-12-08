@@ -23,15 +23,20 @@ const ToastSingle: React.FC<{ toast: ToastItem; onDismiss: (id: string) => void 
       setProgress((prev) => {
         if (prev <= 0) {
           clearInterval(timer);
-          onDismiss(toast.id);
           return 0;
         }
-        return prev - step;
+        return Math.max(0, prev - step);
       });
     }, interval);
 
     return () => clearInterval(timer);
-  }, [duration, isPaused, onDismiss, toast.id]);
+  }, [duration, isPaused]);
+
+  useEffect(() => {
+    if (progress <= 0) {
+      onDismiss(toast.id);
+    }
+  }, [progress, onDismiss, toast.id]);
 
   const iconMap = {
     success: <CheckCircle2 className="text-emerald-400 shrink-0" size={20} />,

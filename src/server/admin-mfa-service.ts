@@ -4,7 +4,8 @@ import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
 import { db, isFirebaseAdminReady } from './db';
 import { sendAdminMfaEmail } from './resend-service';
-import { extractClientIp, getApproximateLocation, parseDeviceAndBrowser } from './security-service';
+import { extractClientIp, getApproximateLocation, parseDeviceAndBrowser, verifyFirebaseIdToken } from './security-service';
+import { verifySessionToken } from './admin-auth';
 
 const MFA_STORE_FILE = path.join(process.cwd(), 'admin-mfa-store.json');
 const SECRET_SALT = process.env.ADMIN_MFA_SALT || 'smartledgerx_bank_grade_mfa_salt_2026_secured';
@@ -758,15 +759,17 @@ export function extractSessionTokenFromRequest(req: Request): string | null {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     return authHeader.substring(7).trim();
   }
-  // 2. Custom header
-  const customHeader = req.headers['x-admin-session'] as string;
+  // 2. Custom headers
+  const customHeader = (req.headers['x-admin-session'] || req.headers['x-admin-token']) as string;
   if (customHeader) return customHeader.trim();
 
   // 3. Cookie header
   const cookieHeader = req.headers.cookie;
   if (cookieHeader) {
-    const match = cookieHeader.match(/(?:^|;\s*)admin_session=([^;]+)/);
-    if (match) return decodeURIComponent(match[1]);
+    const matchSession = cookieHeader.match(/(?:^|;\s*)admin_session=([^;]+)/);
+    if (matchSession) return decodeURIComponent(matchSession[1]);
+    const matchToken = cookieHeader.match(/(?:^|;\s*)admin_token=([^;]+)/);
+    if (matchToken) return decodeURIComponent(matchToken[1]);
   }
 
   return null;
@@ -803,6 +806,185 @@ export function verifyAdminSessionToken(token: string | null): {
 
   const admin = store.admins[session.email.toLowerCase()];
   return { valid: true, session, admin };
+}
+
+function resolveFirebaseApiKey(): string {
+  if (process.env.VITE_FIREBASE_API_KEY) {
+    return process.env.VITE_FIREBASE_API_KEY;
+  }
+  try {
+    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (cfg?.apiKey) return cfg.apiKey;
+    }
+  } catch {}
+  return '';
+}
+
+/**
+ * Authoritative request authentication for Admin MFA & Security endpoints.
+ * Verifies MFA session tokens (in-memory & Firestore), central admin session tokens,
+ * and allowlisted Firebase ID tokens while enforcing revocation, expiration, and lockdown rules.
+ */
+export async function authenticateAdminRequest(req: Request): Promise<{
+  valid: boolean;
+  session?: AdminSession;
+  admin?: AdminRecord;
+  error?: string;
+  code?: string;
+}> {
+  const token = extractSessionTokenFromRequest(req);
+  if (!token) {
+    return {
+      valid: false,
+      error: 'Authentication required. No session token provided.',
+      code: 'NO_TOKEN',
+    };
+  }
+
+  // 1. Check active MFA session in memory/disk store
+  const directVerification = verifyAdminSessionToken(token);
+  if (directVerification.valid && directVerification.session) {
+    return directVerification;
+  }
+  if (
+    directVerification.code === 'SESSION_REVOKED' ||
+    directVerification.code === 'SESSION_EXPIRED' ||
+    directVerification.code === 'PORTAL_LOCKED'
+  ) {
+    return directVerification;
+  }
+
+  // 2. Check Firestore 'admin_sessions' (handles serverless cold-starts)
+  if (isFirebaseAdminReady) {
+    try {
+      const snap = await db
+        .collection('admin_sessions')
+        .where('sessionToken', '==', token)
+        .limit(1)
+        .get();
+      if (!snap.empty) {
+        const persistedSession = snap.docs[0].data() as AdminSession;
+        store.sessions[token] = persistedSession;
+        saveStoreToDisk();
+        const rechecked = verifyAdminSessionToken(token);
+        if (rechecked.valid || rechecked.code !== 'INVALID_TOKEN') {
+          return rechecked;
+        }
+      }
+    } catch (e) {
+      console.warn('[AdminMFA] Firestore session lookup warning:', e);
+    }
+  }
+
+  // 3. Check Central Admin Password Session Token (from /api/admin/login)
+  if (verifySessionToken(token)) {
+    const masterEmail = 'admin@smartledgerx.io';
+    const admin = store.admins[masterEmail] || INITIAL_ADMINS[0];
+    if (store.securityState.portalLocked && admin.role !== 'Super Admin') {
+      return {
+        valid: false,
+        error: 'Portal is currently in Emergency Lockdown.',
+        code: 'PORTAL_LOCKED',
+      };
+    }
+
+    const clientIp = extractClientIp(req);
+    const parsedDevice = parseDeviceAndBrowser(req);
+    const location = await getApproximateLocation(clientIp);
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
+
+    const mappedSession: AdminSession = {
+      sessionId: `asess_pwd_${token.substring(0, 12)}`,
+      sessionToken: token,
+      uid: admin.uid,
+      email: admin.email,
+      role: admin.role,
+      ip: clientIp,
+      userAgent: req.headers['user-agent'] || 'Unknown User-Agent',
+      deviceFingerprint: 'password_authenticated_session',
+      device: `${parsedDevice.browser} on ${parsedDevice.os} (${parsedDevice.category})`,
+      browser: parsedDevice.browser,
+      location,
+      createdAt: nowIso,
+      expiresAt,
+      revoked: false,
+    };
+
+    store.sessions[token] = mappedSession;
+    saveStoreToDisk();
+
+    return {
+      valid: true,
+      session: mappedSession,
+      admin,
+    };
+  }
+
+  // 4. Check Firebase ID Token (JWT format: header.payload.signature)
+  if (token.split('.').length === 3) {
+    try {
+      const apiKey = resolveFirebaseApiKey();
+      const fbVerify = await verifyFirebaseIdToken(token, apiKey);
+      if (fbVerify.valid && fbVerify.email) {
+        const { isAllowed, admin } = await checkAdminAllowlist(fbVerify.email, fbVerify.uid);
+        if (!isAllowed || !admin) {
+          return {
+            valid: false,
+            error: 'Unauthorized access: This account is not on the admin allowlist.',
+            code: 'UNAUTHORIZED_ADMIN',
+          };
+        }
+
+        if (store.securityState.portalLocked && admin.role !== 'Super Admin') {
+          return {
+            valid: false,
+            error: 'Portal is currently in Emergency Lockdown.',
+            code: 'PORTAL_LOCKED',
+          };
+        }
+
+        // Reuse any active non-expired session for this admin or create a session record
+        const existingActive = Object.values(store.sessions).find(
+          (s) =>
+            s.email.toLowerCase() === admin.email.toLowerCase() &&
+            !s.revoked &&
+            new Date(s.expiresAt).getTime() > Date.now()
+        );
+
+        if (existingActive) {
+          return {
+            valid: true,
+            session: existingActive,
+            admin,
+          };
+        }
+
+        const clientIp = extractClientIp(req);
+        const parsedDevice = parseDeviceAndBrowser(req);
+        const location = await getApproximateLocation(clientIp);
+        const session = createAdminSessionRecord(
+          admin,
+          req,
+          'firebase_id_token_session',
+          parsedDevice,
+          location
+        );
+
+        return {
+          valid: true,
+          session,
+          admin,
+        };
+      }
+    } catch (err) {
+      console.warn('[AdminMFA] Firebase ID token verification notice:', err);
+    }
+  }
+
+  return directVerification;
 }
 
 // --- Session & Device Revocation ---
@@ -1006,8 +1188,7 @@ export function getSecurityOverviewData(currentSessionToken: string | null) {
 
 export function requireAdminRole(allowedRoles: string[]) {
   return async (req: Request, res: Response, next: NextFunction) => {
-    const token = extractSessionTokenFromRequest(req);
-    const verification = verifyAdminSessionToken(token);
+    const verification = await authenticateAdminRequest(req);
 
     if (!verification.valid || !verification.session) {
       return res.status(401).json({

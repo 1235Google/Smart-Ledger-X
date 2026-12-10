@@ -17,6 +17,7 @@ interface BackupHistoryListProps {
   onDelete: (backup: BackupMetadata) => void;
   onDownload: (backup: BackupMetadata) => void;
   onInspect: (backup: BackupMetadata) => void;
+  onVerify?: (backup: BackupMetadata) => void;
 }
 
 export default function BackupHistoryList({
@@ -26,6 +27,7 @@ export default function BackupHistoryList({
   onDelete,
   onDownload,
   onInspect,
+  onVerify,
 }: BackupHistoryListProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
@@ -188,13 +190,18 @@ export default function BackupHistoryList({
                     <div className="flex items-center gap-2.5 flex-wrap">
                       <h4 className="text-sm font-bold text-white tracking-tight">{item.name}</h4>
                       {getTypeBadge(item.type)}
+                      {item.backupMode && (
+                        <span className="px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 text-[10px] font-semibold uppercase">
+                          {item.backupMode}
+                        </span>
+                      )}
                       {isFailed ? (
                         <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-300 border border-rose-500/20 text-[10px] font-semibold flex items-center gap-1">
                           <AlertCircle size={10} /> Failed
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 text-[10px] font-semibold flex items-center gap-1">
-                          <CheckCircle2 size={10} /> Success
+                          <CheckCircle2 size={10} /> Verified
                         </span>
                       )}
                       {item.status === 'restored' && (
@@ -259,29 +266,43 @@ export default function BackupHistoryList({
 
                 {/* Right section: Action Buttons */}
                 <div className="flex items-center gap-2 self-end md:self-center pt-2 md:pt-0 border-t md:border-t-0 border-white/[0.04] w-full md:w-auto justify-end">
+                  {!isFailed && onVerify && (
+                    <button
+                      onClick={() => onVerify(item)}
+                      className="p-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 rounded-xl border border-emerald-500/20 transition-colors"
+                      title="Verify SHA-256 Integrity"
+                    >
+                      <Shield size={16} />
+                    </button>
+                  )}
+
                   <button
                     onClick={() => onInspect(item)}
                     className="p-2.5 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white rounded-xl border border-white/[0.06] transition-colors"
-                    title="Inspect Snapshot JSON Details"
+                    title="Inspect Snapshot Details"
                   >
                     <Eye size={16} />
                   </button>
 
-                  <button
-                    onClick={() => onDownload(item)}
-                    className="p-2.5 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white rounded-xl border border-white/[0.06] transition-colors"
-                    title="Download Encrypted Archive"
-                  >
-                    <Download size={16} />
-                  </button>
+                  {!isFailed && (
+                    <button
+                      onClick={() => onDownload(item)}
+                      className="p-2.5 bg-white/[0.03] hover:bg-white/[0.08] text-slate-300 hover:text-white rounded-xl border border-white/[0.06] transition-colors"
+                      title="Download Encrypted Archive"
+                    >
+                      <Download size={16} />
+                    </button>
+                  )}
 
-                  <button
-                    onClick={() => onRestore(item)}
-                    className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-indigo-200 border border-indigo-500/30 rounded-xl text-xs font-semibold transition-all shadow-sm"
-                  >
-                    <RotateCcw size={14} />
-                    <span>Restore</span>
-                  </button>
+                  {!isFailed && (
+                    <button
+                      onClick={() => onRestore(item)}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-indigo-200 border border-indigo-500/30 rounded-xl text-xs font-semibold transition-all shadow-sm"
+                    >
+                      <RotateCcw size={14} />
+                      <span>Restore</span>
+                    </button>
+                  )}
 
                   <button
                     onClick={() => onDelete(item)}

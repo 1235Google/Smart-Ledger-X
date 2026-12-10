@@ -1,30 +1,32 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth } from '../lib/firebase';
-import { 
-  BackupService, 
-  BackupStats, 
-  BackupProgressInfo 
+import {
+  BackupService,
+  BackupStats,
+  BackupProgressInfo,
+  ServerBackupStatusSummary,
 } from '../lib/backupService';
-import { 
-  getAuthenticatedUser, 
-  classifyBackupError, 
-  signInGoogleUser, 
-  AuthErrorInfo, 
-  AuthStatusState 
+import {
+  classifyBackupError,
+  signInGoogleUser,
+  AuthErrorInfo,
+  AuthStatusState,
 } from '../lib/backupAuth';
 import { BackupMetadata, BackupType } from '../types';
 import { useToast } from '../context/ToastContext';
 import { useStore } from '../context/StoreContext';
 
 export function useBackup() {
-  const { backupSettings, updateBackupSettings, applyRestoredState } = useStore();
+  const store = useStore();
+  const { backupSettings, updateBackupSettings, applyRestoredState } = store;
   const { showSuccess, showError, showInfo } = useToast();
 
   const [authStatus, setAuthStatus] = useState<AuthStatusState>('loading');
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
 
+  const [serverSummary, setServerSummary] = useState<ServerBackupStatusSummary | null>(null);
   const [backups, setBackups] = useState<BackupMetadata[]>([]);
   const [isLoadingBackups, setIsLoadingBackups] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -36,9 +38,56 @@ export function useBackup() {
     percentage: 0,
     message: '',
   });
+  const [lastRunResult, setLastRunResult] = useState<{
+    success: boolean;
+    message: string;
+    backup?: BackupMetadata | null;
+  } | null>(null);
 
   const [errorInfo, setErrorInfo] = useState<AuthErrorInfo | null>(null);
   const isMountedRef = useRef(true);
+
+  const buildCurrentLedgerSnapshot = useCallback(() => {
+    return {
+      isSetupComplete: store.isSetupComplete,
+      startingBalance: store.startingBalance,
+      transactions: store.transactions || [],
+      customers: store.customers || [],
+      gullakEntries: store.gullakEntries || [],
+      savingsGoals: store.savingsGoals || [],
+      investments: store.investments || [],
+      generatedReports: store.generatedReports || [],
+      financeHabits: store.financeHabits || [],
+      automationRules: store.automationRules || [],
+      securityLogs: store.securityLogs || [],
+      emailHistory: store.emailHistory || [],
+      gullakSettings: store.gullakSettings || {},
+      securitySettings: store.securitySettings || {},
+      emailSettings: store.emailSettings || {},
+      reportSettings: store.reportSettings || {},
+      generalSettings: store.generalSettings || { timezone: 'Asia/Kolkata' },
+      backupSettings: store.backupSettings || {},
+    };
+  }, [
+    store.isSetupComplete,
+    store.startingBalance,
+    store.transactions,
+    store.customers,
+    store.gullakEntries,
+    store.savingsGoals,
+    store.investments,
+    store.generatedReports,
+    store.financeHabits,
+    store.automationRules,
+    store.securityLogs,
+    store.emailHistory,
+    store.gullakSettings,
+    store.securitySettings,
+    store.emailSettings,
+    store.reportSettings,
+    store.generalSettings,
+    store.backupSettings,
+  ]);
 
   // Monitor Network Status
   useEffect(() => {
@@ -58,7 +107,7 @@ export function useBackup() {
 
   // Global onAuthStateChanged subscriber to prevent false "unauthenticated" flashes
   useEffect(() => {
-    let timer: NodeJS.Timeout | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     const unsubscribe = onAuthStateChanged(
       auth,
@@ -67,12 +116,10 @@ export function useBackup() {
         if (timer) clearTimeout(timer);
 
         if (user) {
-          console.log('[useBackup] Auth state confirmed:', user.email);
           setAuthUser(user);
           setAuthStatus('authenticated');
           setErrorInfo(null);
         } else {
-          // Allow 1.2s grace period before marking unauthenticated (eliminates refresh flash)
           timer = setTimeout(() => {
             if (!isMountedRef.current) return;
             if (!auth.currentUser) {
@@ -96,7 +143,7 @@ export function useBackup() {
     };
   }, []);
 
-  // Fetch Backups
+  // Load synchronized status + history directly from authoritative backend
   const loadBackups = useCallback(async (isManualRefresh = false) => {
     if (!isMountedRef.current) return;
 
@@ -104,15 +151,16 @@ export function useBackup() {
     else setIsLoadingBackups(true);
 
     try {
-      const data = await BackupService.listBackups();
+      const summary = await BackupService.getStatusSummary();
       if (isMountedRef.current) {
-        setBackups(data);
+        setServerSummary(summary);
+        setBackups(Array.isArray(summary.backups) ? summary.backups : []);
+        setErrorInfo(null);
       }
     } catch (err: any) {
       if (isMountedRef.current) {
-        console.error('[useBackup] Fetch error:', err);
-        const classified = classifyBackupError(err);
-        setErrorInfo(classified);
+        console.error('[useBackup] Fetch status error:', err);
+        setErrorInfo(classifyBackupError(err));
       }
     } finally {
       if (isMountedRef.current) {
@@ -122,49 +170,65 @@ export function useBackup() {
     }
   }, []);
 
-  // Trigger load when authenticated user changes
+  // Load backups & sync encrypted snapshot cache when user authenticates
   useEffect(() => {
     if (authStatus === 'authenticated' && authUser) {
       loadBackups();
+      // Keep backend snapshot cache fresh for unattended 24h IST scheduled backups
+      BackupService.syncSnapshotCache(buildCurrentLedgerSnapshot(), {
+        autoBackupEnabled: backupSettings?.autoBackupEnabled !== false,
+        frequency: backupSettings?.frequency || '24h',
+        retention: backupSettings?.retention || '30',
+      }).catch(() => {});
+
+      const pollInterval = setInterval(() => {
+        if (!BackupService.isOperationActive()) {
+          loadBackups(false);
+        }
+      }, 30000);
+      return () => clearInterval(pollInterval);
     }
   }, [authStatus, authUser?.uid, loadBackups]);
 
-  // Create Backup
-  const runBackup = async (type: BackupType = 'manual'): Promise<BackupMetadata> => {
+  // Execute real backend backup with live progress polling
+  const runBackup = async (
+    type: BackupType = 'manual',
+    options?: { forceFull?: boolean }
+  ): Promise<BackupMetadata> => {
     if (isCreating || BackupService.isOperationActive()) {
-      throw new Error('A backup operation is currently in progress.');
+      throw new Error('A backup operation is already in progress.');
     }
 
     setIsCreating(true);
     setErrorInfo(null);
+    setLastRunResult(null);
     setProgressInfo({
       stage: 'preparing',
       percentage: 5,
-      message: 'Initializing zero-knowledge cloud backup pipeline...',
+      message: 'Starting secure backend backup job...',
     });
 
     try {
-      const newBackup = await BackupService.createBackup(type, (info) => {
-        if (isMountedRef.current) {
-          setProgressInfo(info);
+      const newBackup = await BackupService.createBackup(
+        type,
+        (info) => {
+          if (isMountedRef.current) {
+            setProgressInfo(info);
+          }
+        },
+        {
+          forceFull: options?.forceFull,
+          ledgerSnapshot: buildCurrentLedgerSnapshot(),
         }
-      });
+      );
 
       if (isMountedRef.current) {
-        setBackups((prev) => [newBackup, ...prev.filter((b) => b.id !== newBackup.id)]);
-        
-        const backupDate = newBackup.date || new Date(newBackup.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-        const backupTime = newBackup.time || new Date(newBackup.createdAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        // Refresh full backend status summary so metrics, 7d count, IST timestamps & health sync immediately
+        await loadBackups(false);
+
         const backupSize = BackupService.formatSize(newBackup.size || newBackup.fileSize);
-        const totalRecords = newBackup.recordsCount || (
-          (newBackup.itemCounts?.transactions || 0) +
-          (newBackup.itemCounts?.customers || 0) +
-          (newBackup.itemCounts?.savingsGoals || 0) +
-          (newBackup.itemCounts?.gullakEntries || 0) +
-          (newBackup.itemCounts?.investments || 0) +
-          (newBackup.itemCounts?.reports || 0) +
-          (newBackup.itemCounts?.bills || 0)
-        ) || 1;
+        const modeLabel = newBackup.backupMode === 'incremental' ? 'Incremental' : 'Full';
+        const durationLabel = newBackup.durationFormatted || (newBackup.durationMs ? `${(newBackup.durationMs / 1000).toFixed(2)}s` : '');
 
         if (updateBackupSettings) {
           updateBackupSettings({
@@ -178,12 +242,17 @@ export function useBackup() {
           });
         }
 
+        setLastRunResult({
+          success: true,
+          message: `${modeLabel} backup encrypted, uploaded & SHA-256 verified${durationLabel ? ` in ${durationLabel}` : ''}`,
+          backup: newBackup,
+        });
+
         showSuccess(
-          '✅ Backup Completed Successfully',
-          `Your Smart Ledger data has been safely backed up.\nDate: ${backupDate} • Time: ${backupTime} • Size: ${backupSize}`
+          'Backup Verified & Saved',
+          `${modeLabel} encrypted snapshot (${backupSize}) verified with SHA-256 checksum.`
         );
 
-        // Keep progress at 100 for a moment before clearing
         setTimeout(() => {
           if (isMountedRef.current) {
             setIsCreating(false);
@@ -194,28 +263,50 @@ export function useBackup() {
 
       return newBackup;
     } catch (err: any) {
-      console.error('Backup failed (with error details):', err);
+      console.error('[useBackup] Backup execution failed:', err);
       const classified = classifyBackupError(err);
       if (isMountedRef.current) {
         setErrorInfo(classified);
         setProgressInfo({ stage: 'failed', percentage: 0, message: classified.message });
-        showError(
-          '❌ Backup Failed',
-          'Please check your internet connection and try again.'
-        );
+        setLastRunResult({
+          success: false,
+          message: err?.message || classified.message,
+        });
+        showError('Backup Failed', err?.message || classified.message);
+        await loadBackups(false).catch(() => {});
 
         setTimeout(() => {
           if (isMountedRef.current) {
             setIsCreating(false);
             setProgressInfo({ stage: 'idle', percentage: 0, message: '' });
           }
-        }, 2500);
+        }, 2000);
       }
       throw err;
     }
   };
 
-  // Restore Backup
+  // Verify Integrity of a specific snapshot on backend
+  const verifyBackup = async (backupId: string) => {
+    try {
+      const res = await BackupService.verifyBackup(backupId);
+      if (res.verified) {
+        showSuccess(
+          'Integrity Verified',
+          `SHA-256 archive & payload checksums matched (${(res.calculatedChecksum || '').slice(0, 12)}...).`
+        );
+      } else {
+        showError('Integrity Check Failed', res.error || 'SHA-256 checksum mismatch detected.');
+      }
+      return res;
+    } catch (err: any) {
+      const classified = classifyBackupError(err);
+      showError(classified.title, classified.message);
+      throw err;
+    }
+  };
+
+  // Restore Backup from verified encrypted archive (supports incremental chains)
   const restoreBackup = async (
     backupId: string,
     onProgress?: (message: string, percent: number) => void
@@ -225,9 +316,12 @@ export function useBackup() {
       const result = await BackupService.restoreBackup(backupId, onProgress);
       if (result.success && result.restoredState) {
         applyRestoredState(result.restoredState);
+        const txCount = Array.isArray(result.restoredState.transactions)
+          ? result.restoredState.transactions.length
+          : 0;
         showSuccess(
-          'Restore Successful',
-          `Restored ${result.restoredState.transactions.length} transactions and point-in-time state.`
+          'Restore Verified & Applied',
+          `Restored ${txCount} transactions after SHA-256 & AES-256-GCM verification.`
         );
         await loadBackups(true);
       }
@@ -235,7 +329,7 @@ export function useBackup() {
     } catch (err: any) {
       const classified = classifyBackupError(err);
       setErrorInfo(classified);
-      showError(classified.title, classified.message);
+      showError(classified.title, err?.message || classified.message);
       throw err;
     }
   };
@@ -246,23 +340,40 @@ export function useBackup() {
     try {
       await BackupService.deleteBackup(backupId, fileName);
       setBackups((prev) => prev.filter((b) => b.id !== backupId));
-      showSuccess('Backup Removed', 'Snapshot permanently deleted from Cloud Storage and database.');
+      await loadBackups(false);
+      showSuccess('Backup Removed', 'Snapshot permanently deleted from cloud vault.');
     } catch (err: any) {
       const classified = classifyBackupError(err);
       setErrorInfo(classified);
-      showError(classified.title, classified.message);
+      showError(classified.title, err?.message || classified.message);
       throw err;
     }
   };
 
-  // Download Backup
+  // Download Encrypted Backup
   const downloadBackup = async (backupId: string, fileName?: string) => {
     try {
       await BackupService.downloadBackup(backupId, fileName);
       showInfo('Download Started', 'Encrypted .backup archive saved to your device.');
     } catch (err: any) {
       const classified = classifyBackupError(err);
-      showError(classified.title, classified.message);
+      showError(classified.title, err?.message || classified.message);
+    }
+  };
+
+  // Update Server Schedule Settings (24h IST scheduler)
+  const updateSchedule = async (settings: {
+    autoBackupEnabled?: boolean;
+    frequency?: '12h' | '24h' | '7d';
+    retention?: '10' | '25' | '30' | 'unlimited';
+    preferredTimeIST?: string;
+  }) => {
+    const updatedSummary = await BackupService.updateSchedule(settings);
+    if (updatedSummary && isMountedRef.current) {
+      setServerSummary(updatedSummary);
+      setBackups(Array.isArray(updatedSummary.backups) ? updatedSummary.backups : []);
+    } else {
+      await loadBackups(false);
     }
   };
 
@@ -284,23 +395,27 @@ export function useBackup() {
 
   const clearError = () => setErrorInfo(null);
 
-  const stats: BackupStats = BackupService.calculateStats(backups, backupSettings);
+  const stats: BackupStats = BackupService.calculateStats(backups, backupSettings, serverSummary);
 
   return {
     authStatus,
     authUser,
     isOnline,
+    serverSummary,
     backups,
     isLoadingBackups,
     isRefreshing,
     isCreating,
     progressInfo,
+    lastRunResult,
     errorInfo,
     stats,
     runBackup,
+    verifyBackup,
     restoreBackup,
     deleteBackup,
     downloadBackup,
+    updateSchedule,
     refreshBackups: () => loadBackups(true),
     handleGoogleSignIn,
     clearError,

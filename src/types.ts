@@ -378,7 +378,7 @@ export interface BackupSettings {
 
 export type BackupType = 'manual' | 'automatic' | 'pre-restore' | 'on-login' | 'on-logout' | 'daily';
 
-export type BackupProgressStage = 'idle' | 'preparing' | 'encrypting' | 'uploading' | 'verifying' | 'completed' | 'failed';
+export type BackupProgressStage = 'idle' | 'preparing' | 'collecting' | 'compressing' | 'encrypting' | 'uploading' | 'verifying' | 'completed' | 'failed';
 
 export interface BackupItemCounts {
   transactions: number;
@@ -401,21 +401,33 @@ export interface BackupMetadata {
   time?: string;
   fileSize: number;
   size: number;
+  rawSizeBytes?: number;
   durationMs?: number;
   durationFormatted?: string;
   status: 'verified' | 'failed' | 'pending' | 'restored';
   version: string;
   appVersion?: string;
   encryptionVersion?: string;
+  compression?: string;
   device?: string;
   restoreVersion?: string;
   type: BackupType;
+  backupMode?: 'full' | 'incremental';
+  parentBackupId?: string | null;
+  baseBackupId?: string | null;
+  deltaStats?: {
+    changedRecords: number;
+    deletedRecords: number;
+    unchangedRecords: number;
+  } | null;
   checksum: string;
   checksumSha256: string;
+  payloadChecksumSha256?: string;
   encryptionIv?: string;
   itemCounts?: BackupItemCounts;
   recordsCount?: number;
   storagePath?: string;
+  cloudProviders?: string[];
   userId?: string;
   compressed?: boolean;
   lastRestoredAt?: string;

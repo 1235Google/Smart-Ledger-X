@@ -6,33 +6,54 @@ import { useStore } from '../../context/StoreContext';
 import { useToast } from '../../context/ToastContext';
 import AnimatedButton from '../ui/AnimatedButton';
 
+import { BackupService } from '../../lib/backupService';
+
 interface BackupSettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onSaveSchedule?: (settings: {
+    autoBackupEnabled: boolean;
+    frequency: '12h' | '24h' | '7d';
+    retention: '10' | '25' | '30' | 'unlimited';
+  }) => Promise<void>;
 }
 
-export default function BackupSettingsModal({ isOpen, onClose }: BackupSettingsModalProps) {
+export default function BackupSettingsModal({ isOpen, onClose, onSaveSchedule }: BackupSettingsModalProps) {
   const { backupSettings, updateBackupSettings } = useStore();
-  const { showSuccess } = useToast();
+  const { showSuccess, showError } = useToast();
 
   const [frequency, setFrequency] = useState<'12h' | '24h' | '7d'>(backupSettings?.frequency || '24h');
   const [retention, setRetention] = useState<'10' | '25' | '30' | 'unlimited'>(backupSettings?.retention || '30');
   const [autoBackupEnabled, setAutoBackupEnabled] = useState(backupSettings?.autoBackupEnabled ?? true);
   const [notifyOnSuccess, setNotifyOnSuccess] = useState(backupSettings?.notifyOnSuccess ?? true);
+  const [isSaving, setIsSaving] = useState(false);
 
   if (!isOpen) return null;
 
-  const handleSave = () => {
-    updateBackupSettings({
-      ...backupSettings,
-      frequency,
-      retention,
-      autoBackupEnabled,
-      notifyOnSuccess,
-    });
+  const handleSave = async () => {
+    setIsSaving(true);
+    try {
+      updateBackupSettings({
+        ...backupSettings,
+        frequency,
+        retention,
+        autoBackupEnabled,
+        notifyOnSuccess,
+      });
 
-    showSuccess('Settings Updated', 'Automated backup preferences and retention rules saved.');
-    onClose();
+      if (onSaveSchedule) {
+        await onSaveSchedule({ autoBackupEnabled, frequency, retention });
+      } else {
+        await BackupService.updateSchedule({ autoBackupEnabled, frequency, retention });
+      }
+
+      showSuccess('Schedule Synced', 'Server-side IST backup schedule and retention rules updated.');
+      onClose();
+    } catch (err: any) {
+      showError('Schedule Sync Failed', err?.message || 'Could not update server backup schedule.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (

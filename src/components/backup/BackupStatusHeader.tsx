@@ -46,7 +46,7 @@ export default function BackupStatusHeader({
         </div>
 
         <p className="text-slate-400 text-sm max-w-2xl leading-relaxed">
-          Highly secure backup system. Your financial records are compressed, encrypted on your device, and checked for safety before saving to Cloud Storage.
+          Fast, incremental cloud disaster recovery. Your ledger data is compressed, encrypted on the secure backend with AES-256-GCM, and verified via SHA-256 checksums before marking success.
         </p>
 
         {/* Live system pills */}

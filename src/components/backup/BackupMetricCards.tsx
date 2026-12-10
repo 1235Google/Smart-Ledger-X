@@ -1,17 +1,15 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { 
-  ShieldCheck, HardDrive, Clock, Calendar, 
-  Lock, Smartphone, Activity, Sparkles, CheckCircle2, ArrowUpRight
-} from 'lucide-react';
+import { HardDrive, Clock, Lock, Activity } from 'lucide-react';
 import { BackupStats, BackupService } from '../../lib/backupService';
 import { APP_VERSION, ENCRYPTION_VERSION } from '../../lib/backupCrypto';
 
 interface BackupMetricCardsProps {
   stats: BackupStats;
+  frequencyHours?: number;
 }
 
-export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
+export default function BackupMetricCards({ stats, frequencyHours = 24 }: BackupMetricCardsProps) {
   const getDeviceName = () => {
     if (typeof navigator === 'undefined') return 'Web Client';
     const ua = navigator.userAgent;
@@ -27,30 +25,39 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
     switch (stats.status) {
       case 'healthy':
         return {
-          bg: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25',
           dot: 'bg-emerald-400',
           text: stats.health || 'Optimal • Verified',
-          score: '100% Secure',
+          score: stats.checksumVerified ? 'SHA-256 Verified' : 'Ready for Backup',
+          checksumLabel: stats.checksumVerified ? 'Verified' : 'Pending',
+          checksumClass: stats.checksumVerified ? 'text-emerald-400' : 'text-slate-400',
         };
       case 'warning':
         return {
-          bg: 'bg-amber-500/10 text-amber-300 border-amber-500/25',
           dot: 'bg-amber-400',
           text: stats.health || 'Warning • Overdue',
           score: 'Action Recommended',
+          checksumLabel: stats.checksumVerified ? 'Verified' : 'Pending',
+          checksumClass: 'text-amber-400',
         };
       case 'error':
       default:
         return {
-          bg: 'bg-rose-500/10 text-rose-300 border-rose-500/25',
           dot: 'bg-rose-400',
           text: stats.health || 'Needs Retry',
           score: 'Attention Required',
+          checksumLabel: 'Retry Needed',
+          checksumClass: 'text-rose-400',
         };
     }
   };
 
   const health = getHealthBadge();
+  const freqLabel =
+    frequencyHours === 12
+      ? 'Every 12 Hours'
+      : frequencyHours === 168
+      ? 'Every 7 Days'
+      : 'Every 24 Hours';
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -61,7 +68,7 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
         className="relative overflow-hidden rounded-[24px] bg-[#0c0e17]/90 border border-white/[0.08] p-5 shadow-xl backdrop-blur-xl group"
       >
         <div className="absolute top-0 right-0 w-32 h-32 bg-emerald-500/5 rounded-full blur-2xl group-hover:bg-emerald-500/10 transition-colors pointer-events-none" />
-        
+
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Health Status</span>
           <div className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
@@ -79,7 +86,7 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
 
         <div className="mt-4 pt-3 border-t border-white/[0.05] flex items-center justify-between text-[11px] text-slate-400">
           <span>SHA-256 Checksum</span>
-          <span className="text-emerald-400 font-mono font-medium">Verified</span>
+          <span className={`${health.checksumClass} font-mono font-medium`}>{health.checksumLabel}</span>
         </div>
       </motion.div>
 
@@ -103,7 +110,7 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
             {BackupService.formatSize(stats.totalStorageBytes)}
           </h3>
           <p className="text-xs text-slate-400">
-            {stats.totalBackups} snapshot{stats.totalBackups === 1 ? '' : 's'} stored
+            {stats.totalBackups} verified snapshot{stats.totalBackups === 1 ? '' : 's'} stored
           </p>
         </div>
 
@@ -115,7 +122,7 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
         </div>
       </motion.div>
 
-      {/* 3. Schedule & Timestamps Card */}
+      {/* 3. Schedule & Timestamps Card (IST) */}
       <motion.div
         whileHover={{ y: -2 }}
         transition={{ duration: 0.2 }}
@@ -134,18 +141,18 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
           <div className="text-sm font-semibold text-white">
             Last: <span className="text-slate-300">{BackupService.formatRelativeTime(stats.latestBackupDate)}</span>
           </div>
-          <p className="text-xs text-slate-400">
-            Next: {stats.nextBackupDate ? new Date(stats.nextBackupDate).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'In 24h'}
+          <p className="text-xs text-slate-400 truncate">
+            Next: {stats.nextBackupIST || (stats.nextBackupDate ? BackupService.formatIST(stats.nextBackupDate) : 'Paused')}
           </p>
         </div>
 
         <div className="mt-4 pt-3 border-t border-white/[0.05] flex items-center justify-between text-[11px] text-slate-400">
-          <span>Frequency</span>
-          <span className="text-blue-300 font-medium">Every 24 Hours</span>
+          <span>Frequency (IST)</span>
+          <span className="text-blue-300 font-medium">{freqLabel}</span>
         </div>
       </motion.div>
 
-      {/* 4. Security & Device Card */}
+      {/* 4. Security & Node Card */}
       <motion.div
         whileHover={{ y: -2 }}
         transition={{ duration: 0.2 }}
@@ -154,7 +161,7 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
         <div className="absolute top-0 right-0 w-32 h-32 bg-violet-500/5 rounded-full blur-2xl group-hover:bg-violet-500/10 transition-colors pointer-events-none" />
 
         <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Security & Node</span>
+          <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Security & Vault</span>
           <div className="p-2 rounded-xl bg-violet-500/10 text-violet-400 border border-violet-500/20">
             <Lock size={18} />
           </div>
@@ -166,8 +173,8 @@ export default function BackupMetricCards({ stats }: BackupMetricCardsProps) {
         </div>
 
         <div className="mt-4 pt-3 border-t border-white/[0.05] flex items-center justify-between text-[11px] text-slate-400">
-          <span>Storage Isolation</span>
-          <span className="text-violet-300 font-medium">User UID Scoped</span>
+          <span>Key Custody</span>
+          <span className="text-violet-300 font-medium">Backend Vault • UID Scoped</span>
         </div>
       </motion.div>
     </div>

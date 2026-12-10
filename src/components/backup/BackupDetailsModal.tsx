@@ -53,8 +53,8 @@ export default function BackupDetailsModal({ backup, onClose }: BackupDetailsMod
         {/* Quick Grid Spec */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-shrink-0 text-xs">
           <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.06]">
-            <span className="text-slate-400 text-[10px] block uppercase">Format</span>
-            <span className="font-semibold text-white font-mono">AES-256-CBC</span>
+            <span className="text-slate-400 text-[10px] block uppercase">Encryption</span>
+            <span className="font-semibold text-white font-mono">{backup.encryptionVersion || 'AES-256-GCM'}</span>
           </div>
           <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.06]">
             <span className="text-slate-400 text-[10px] block uppercase">Archive Size</span>
@@ -62,11 +62,13 @@ export default function BackupDetailsModal({ backup, onClose }: BackupDetailsMod
           </div>
           <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.06]">
             <span className="text-slate-400 text-[10px] block uppercase">Compression</span>
-            <span className="font-semibold text-emerald-300 font-mono">DEFLATE Lv9</span>
+            <span className="font-semibold text-emerald-300 font-mono">{backup.compression || 'GZIP-Lv6'}</span>
           </div>
           <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.06]">
-            <span className="text-slate-400 text-[10px] block uppercase">Version</span>
-            <span className="font-semibold text-white font-mono">v{backup.version}</span>
+            <span className="text-slate-400 text-[10px] block uppercase">Mode / Ver</span>
+            <span className="font-semibold text-white font-mono">
+              {backup.backupMode ? backup.backupMode.toUpperCase() : 'FULL'} v{backup.version}
+            </span>
           </div>
         </div>
 

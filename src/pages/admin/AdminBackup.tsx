@@ -68,46 +68,18 @@ export default function AdminBackup() {
   }, []);
 
   const handleCreateSnapshot = async () => {
-    if (isCreating) return;
+    if (isCreating || BackupService.isOperationActive()) return;
     setIsCreating(true);
-    setProgressStage('Triggering server-side backup pipeline...');
-    setProgressValue(20);
+    setProgressStage('Starting secure backend backup job...');
+    setProgressValue(5);
 
     try {
-      // Progress simulation stage 1
-      const progressTimer1 = setTimeout(() => {
-        setProgressStage('Express Server executing pipeline & encrypting...');
-        setProgressValue(50);
-      }, 800);
-
-      // Progress simulation stage 2
-      const progressTimer2 = setTimeout(() => {
-        setProgressStage('Uploading dual-encrypted payload to Firebase Storage...');
-        setProgressValue(80);
-      }, 1600);
-
-      const targetUid = adminUser?.uid || 'system_admin';
-      const res = await fetch('/api/backup/run-now', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: targetUid })
+      const snapshot = await BackupService.createBackup('manual', (progress) => {
+        setProgressStage(progress.message || progress.stage);
+        setProgressValue(progress.percentage);
       });
 
-      clearTimeout(progressTimer1);
-      clearTimeout(progressTimer2);
-
-      const data = await res.json();
-      
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Server rejected manual backup execution');
-      }
-
-      setProgressStage('Metadata registered in Firestore!');
-      setProgressValue(100);
-
-      const snapshot = data.backup;
-      const backupDate = snapshot.date || new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-      const backupTime = snapshot.time || new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+      const backupDate = snapshot.date || BackupService.formatIST(snapshot.createdAt);
       const backupSize = BackupService.formatSize(snapshot.fileSize || snapshot.size || 0);
 
       updateBackupSettings({
@@ -123,15 +95,15 @@ export default function AdminBackup() {
       localStorage.setItem('smart_ledger_last_backup_time', snapshot.createdAt || new Date().toISOString());
 
       showSuccess(
-        '✅ Backup Completed Successfully',
-        `Disaster recovery backup executed on Firebase Cloud Functions and saved safely to Storage.\nDate: ${backupDate} • Time: ${backupTime} • Size: ${backupSize}`
+        'Backup Completed & Verified',
+        `${snapshot.backupMode === 'incremental' ? 'Incremental' : 'Full'} encrypted snapshot verified (SHA-256). ${backupDate} • Size: ${backupSize}`
       );
       await loadSnapshots();
     } catch (err: any) {
-      console.error('Backup failed:', err);
+      console.error('Admin backup failed:', err);
       showError(
-        '❌ Cloud Backup Failed',
-        err.message || 'The server-side Cloud Function backup failed. Please try again.'
+        'Cloud Backup Failed',
+        err?.message || 'The server-side backup failed. Please try again.'
       );
     } finally {
       setTimeout(() => {
@@ -186,10 +158,7 @@ export default function AdminBackup() {
   };
 
   const formatFileSize = (bytes?: number) => {
-    if (!bytes || bytes === 0) return '42.8 KB';
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return BackupService.formatSize(bytes);
   };
 
   const columns: Column<BackupMetadata>[] = [
@@ -336,7 +305,7 @@ export default function AdminBackup() {
             <div>
               <div className="text-xs text-slate-400 font-medium">Encryption Standard</div>
               <div className={cn('text-sm font-bold', isDark ? 'text-white' : 'text-black')}>
-                AES-256-CBC Zero-Knowledge
+                AES-256-GCM Backend Vault
               </div>
             </div>
           </div>

@@ -7,7 +7,21 @@ import { Server as SocketIOServer } from "socket.io";
 import http from "http";
 import { generateAndSendReport } from "./src/server/report-generator";
 import { callGroqWithRetry, listAvailableModels, executeAurexAI } from "./src/server/groq-service";
-import { executeBackupPipeline, getBackupStatusSummary, getBackupHistory, verifyBackupChecksumStorage, checkAndRunScheduledBackups } from "./src/server/backup-service";
+import {
+  executeBackupPipeline,
+  startAsyncBackupJob,
+  getBackupJobProgress,
+  restoreBackupPipeline,
+  deleteBackupRecord,
+  getBackupArchiveForDownload,
+  getBackupStatusSummary,
+  getBackupHistory,
+  formatRecordForClient,
+  verifyBackupChecksumStorage,
+  updateUserBackupSchedule,
+  syncUserSnapshotCache,
+  checkAndRunScheduledBackups
+} from "./src/server/backup-service";
 import { 
   hashPassword, 
   getStoredHash, 
@@ -2390,30 +2404,93 @@ app.get("/api/admin/check", async (req, res) => {
   // PRODUCTION-GRADE CLOUD BACKUP & DISASTER RECOVERY ENDPOINTS
   // =========================================================================
 
+  interface BackupAuthContext {
+    uid: string;
+    email?: string;
+    firebaseIdToken?: string;
+    isAdmin: boolean;
+  }
+
+  const authenticateBackupRequest = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<BackupAuthContext | null> => {
+    const requestedUid =
+      (typeof req.body?.userId === 'string' && req.body.userId.trim()) ||
+      (typeof req.query?.userId === 'string' && req.query.userId.trim()) ||
+      '';
+
+    // 1. Check Firebase Bearer ID Token
+    const authHeader = req.headers['authorization'] || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+    if (bearerToken) {
+      const fbVerify = await verifyFirebaseIdToken(bearerToken, firebaseApiKey);
+      if (fbVerify.valid && fbVerify.uid) {
+        if (requestedUid && requestedUid !== fbVerify.uid) {
+          res.status(403).json({
+            success: false,
+            error: 'Forbidden: You can only access backups belonging to your own account.',
+          });
+          return null;
+        }
+        return {
+          uid: fbVerify.uid,
+          email: fbVerify.email,
+          firebaseIdToken: bearerToken,
+          isAdmin: false,
+        };
+      }
+    }
+
+    // 2. Check Admin Session Authentication (for Admin Backup Panel)
+    const adminAuth = await authenticateAdminRequest(req);
+    if (adminAuth.valid) {
+      const adminEmail = adminAuth.admin?.email || adminAuth.session?.email;
+      return {
+        uid: requestedUid || adminEmail || 'system_admin',
+        email: adminEmail,
+        isAdmin: true,
+      };
+    }
+
+    res.status(401).json({
+      success: false,
+      error: 'Authentication required. Please sign in to access your cloud backup vault.',
+    });
+    return null;
+  };
+
   app.get('/api/backup/status', async (req, res) => {
     try {
-      const userId = (req.query.userId as string) || 'system_admin';
-      const summary = await getBackupStatusSummary(userId);
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+      const summary = await getBackupStatusSummary(authCtx.uid);
       return res.json(summary);
     } catch (err: any) {
-      return res.status(500).json({ success: false, error: err.message });
+      return res.status(500).json({ success: false, error: err.message || 'Failed to load backup status' });
     }
   });
 
   app.get('/api/backup/latest', async (req, res) => {
     try {
-      const userId = (req.query.userId as string) || 'system_admin';
-      const summary = await getBackupStatusSummary(userId);
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+      const summary = await getBackupStatusSummary(authCtx.uid);
       const latest = summary.lastBackup;
       return res.json({
         success: true,
-        latest: latest ? {
-          timestamp: latest.started_at,
-          checksum: latest.checksum_sha256,
-          verified: latest.checksum_verified,
-          sizeBytes: latest.size_bytes,
-          status: latest.status
-        } : null
+        latest: latest
+          ? {
+              id: latest.id,
+              timestamp: latest.createdAt,
+              checksum: latest.checksumSha256,
+              verified: latest.status === 'verified' || latest.status === 'restored',
+              sizeBytes: latest.size,
+              status: latest.status,
+              backupMode: latest.backupMode,
+            }
+          : null,
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
@@ -2422,25 +2499,28 @@ app.get("/api/admin/check", async (req, res) => {
 
   app.get('/api/backup/history', async (req, res) => {
     try {
-      const search = (req.query.search as string) || '';
-      const type = (req.query.type as string) || '';
-      const page = parseInt(req.query.page as string) || 1;
-      const limit = parseInt(req.query.limit as string) || 10;
-      const days = parseInt(req.query.days as string) || 0;
-      const userId = (req.query.userId as string) || 'system_admin';
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+      const days = parseInt(String(req.query.days || '0'), 10) || 0;
 
       if (days > 0) {
-        const summary = await getBackupStatusSummary(userId);
+        const summary = await getBackupStatusSummary(authCtx.uid);
         return res.json({
           success: true,
           days,
           successfulCount: summary.successCount7d,
-          recentLogs: summary.recentLogs
+          backups: summary.backups,
         });
       }
 
-      const result = getBackupHistory({ search, type, page, limit });
-      return res.json(result);
+      const records = getBackupHistory(authCtx.uid, limit).map(formatRecordForClient);
+      return res.json({
+        success: true,
+        total: records.length,
+        backups: records,
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
     }
@@ -2448,82 +2528,211 @@ app.get("/api/admin/check", async (req, res) => {
 
   app.post('/api/backup/run-now', async (req, res) => {
     try {
-      const userId = (req.body && req.body.userId) || 'system_admin';
-      console.log(`[BackupAPI] Manual backup triggered via run-now for user: ${userId}`);
-      const result = await executeBackupPipeline(userId, 'manual') as any;
-      
-      if (result.status === 'success') {
-        await triggerAlert({
-          type: 'Backup Completed',
-          title: 'Database Cloud Backup Successful',
-          description: `Cloud backup created successfully for user ${userId}. Checksum verified: ${result.checksumSha256 || 'N/A'}. Size: ${result.fileSize || result.size || 0} bytes.`,
-          severity: 'Success',
-          userId
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const triggerRaw = String(req.body?.type || 'manual');
+      const allowedTriggers = new Set(['manual', 'automatic', 'scheduled', 'pre-restore', 'on-login']);
+      const trigger = (allowedTriggers.has(triggerRaw) ? triggerRaw : 'manual') as any;
+      const forceFull = Boolean(req.body?.forceFull);
+      const asyncMode = Boolean(req.body?.async);
+      const ledgerSnapshot =
+        req.body?.ledgerSnapshot && typeof req.body.ledgerSnapshot === 'object'
+          ? req.body.ledgerSnapshot
+          : undefined;
+
+      console.log(`[BackupAPI] ${trigger} backup requested for user ${authCtx.uid} (async=${asyncMode}, forceFull=${forceFull})`);
+
+      if (asyncMode) {
+        const job = startAsyncBackupJob(authCtx.uid, trigger, {
+          firebaseIdToken: authCtx.firebaseIdToken,
+          ledgerSnapshot,
+          forceFull,
         });
-      } else {
-        await triggerAlert({
-          type: 'Backup Failed',
-          title: 'Database Cloud Backup Failed',
-          description: `Database backup failed for user ${userId}. Error: ${result.error_message || 'Storage write failed'}`,
-          severity: 'Critical',
-          userId
+        if (!job.started && job.alreadyRunning) {
+          return res.status(409).json({
+            success: false,
+            alreadyRunning: true,
+            jobId: job.jobId,
+            error: 'A backup operation is already in progress for your account.',
+          });
+        }
+        return res.status(202).json({
+          success: true,
+          jobId: job.jobId,
+          status: 'in_progress',
         });
       }
 
-      return res.json({
-        success: result.status === 'success',
-        backup: result,
-        error: result.error_message
+      const result = await executeBackupPipeline(authCtx.uid, trigger, {
+        firebaseIdToken: authCtx.firebaseIdToken,
+        ledgerSnapshot,
+        forceFull,
+      });
+
+      if (result.alreadyRunning) {
+        return res.status(409).json({
+          success: false,
+          alreadyRunning: true,
+          jobId: result.activeJobId,
+          error: result.error,
+        });
+      }
+
+      const formattedBackup = result.backup ? formatRecordForClient(result.backup) : null;
+
+      if (result.success && result.backup) {
+        await triggerAlert({
+          type: 'Backup Completed',
+          title: 'Cloud Backup Verified',
+          description: `${result.backup.backup_mode.toUpperCase()} encrypted backup completed in ${(result.backup.duration_ms / 1000).toFixed(2)}s. SHA-256: ${result.backup.checksum_sha256.slice(0, 12)}...`,
+          severity: 'Success',
+          userId: authCtx.uid,
+        }).catch(() => {});
+      } else {
+        await triggerAlert({
+          type: 'Backup Failed',
+          title: 'Cloud Backup Failed',
+          description: `Backup failed for user ${authCtx.uid}: ${result.error || 'Unknown error'}`,
+          severity: 'Critical',
+          userId: authCtx.uid,
+        }).catch(() => {});
+      }
+
+      return res.status(result.success ? 200 : 500).json({
+        success: result.success,
+        backup: formattedBackup,
+        error: result.error || null,
       });
     } catch (err: any) {
-      await triggerAlert({
-        type: 'Backup Failed',
-        title: 'Database Cloud Backup Exception',
-        description: `Unexpected exception during backup execution. Error: ${err.message}`,
-        severity: 'Critical'
-      });
-      return res.status(400).json({ success: false, error: err.message || 'Backup run failed' });
+      return res.status(500).json({ success: false, error: err.message || 'Backup run failed' });
     }
   });
 
-  app.post('/api/backup/run', async (req, res) => {
+  app.get('/api/backup/job/:jobId', async (req, res) => {
     try {
-      const userId = (req.body && req.body.userId) || 'system_admin';
-      console.log(`[BackupAPI] Manual backup triggered for user: ${userId}`);
-      const result = await executeBackupPipeline(userId, 'manual');
-      return res.json({
-        success: result.status === 'success',
-        backup: result,
-        error: result.error_message
-      });
-    } catch (err: any) {
-      return res.status(400).json({ success: false, error: err.message || 'Backup run failed' });
-    }
-  });
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
 
-  app.get('/api/backup/:id/verify', (req, res) => {
-    try {
-      const { id } = req.params;
-      const verification = verifyBackupChecksumStorage(id);
-      return res.json(verification);
+      const job = getBackupJobProgress(req.params.jobId, authCtx.uid);
+      if (!job) {
+        return res.status(404).json({ success: false, error: 'Backup job not found or expired.' });
+      }
+
+      return res.json({
+        success: true,
+        job: {
+          ...job,
+          backup: job.backup ? formatRecordForClient(job.backup) : null,
+        },
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  app.get('/api/backup/:id/download', (req, res) => {
+  app.put('/api/backup/schedule', async (req, res) => {
     try {
-      const { id } = req.params;
-      const userId = (req.query.userId as string) || 'system_admin';
-      const file = path.join(process.cwd(), 'backup_storage', userId, `${id}.backup`);
-      if (fs.existsSync(file)) {
-        return res.download(file);
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const schedule = updateUserBackupSchedule(authCtx.uid, {
+        autoBackupEnabled: req.body?.autoBackupEnabled,
+        frequency: req.body?.frequency,
+        retention: req.body?.retention,
+        preferredTimeIST: req.body?.preferredTimeIST,
+      });
+
+      const summary = await getBackupStatusSummary(authCtx.uid);
+      return res.json({ success: true, schedule, summary });
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err.message || 'Failed to update backup schedule' });
+    }
+  });
+
+  app.post('/api/backup/sync-snapshot', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      if (!req.body?.ledgerSnapshot || typeof req.body.ledgerSnapshot !== 'object') {
+        return res.status(400).json({ success: false, error: 'ledgerSnapshot object is required.' });
       }
-      const fileAlt = path.join(process.cwd(), 'backup_storage', userId, `ledger_backup_${id}.backup`);
-      if (fs.existsSync(fileAlt)) {
-        return res.download(fileAlt);
+
+      const synced = syncUserSnapshotCache(authCtx.uid, req.body.ledgerSnapshot, req.body?.scheduleSettings);
+      return res.json({ success: true, ...synced });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Snapshot sync failed' });
+    }
+  });
+
+  app.get('/api/backup/:id/verify', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const verification = await verifyBackupChecksumStorage(
+        req.params.id,
+        authCtx.uid,
+        authCtx.firebaseIdToken
+      );
+      return res.status(verification.success ? 200 : 400).json(verification);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/backup/:id/restore', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const result = await restoreBackupPipeline(req.params.id, authCtx.uid, {
+        firebaseIdToken: authCtx.firebaseIdToken,
+      });
+
+      if (!result.success) {
+        return res.status(404).json(result);
       }
-      return res.status(404).json({ success: false, error: 'Backup snapshot archive not found on disk storage' });
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Backup restore failed' });
+    }
+  });
+
+  app.get('/api/backup/:id/download', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const archive = await getBackupArchiveForDownload(
+        req.params.id,
+        authCtx.uid,
+        authCtx.firebaseIdToken
+      );
+      if (!archive) {
+        return res.status(404).json({ success: false, error: 'Backup archive not found or access denied.' });
+      }
+
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${archive.fileName}"`);
+      res.setHeader('X-Backup-Checksum-SHA256', archive.checksum);
+      return res.send(archive.buffer);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/backup/:id', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+
+      const result = await deleteBackupRecord(req.params.id, authCtx.uid, authCtx.firebaseIdToken);
+      if (!result.success) {
+        return res.status(400).json(result);
+      }
+      return res.json({ success: true });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
     }
@@ -2691,22 +2900,38 @@ app.get("/api/admin/check", async (req, res) => {
 
   const handleCronBackup = async (req: any, res: any) => {
     try {
-      // Vercel Cron Authentication validation
-      const authHeader = req.headers['authorization'];
+      // Vercel Cron / Admin Authentication validation
+      const authHeader = req.headers['authorization'] || '';
       const cronSecret = process.env.CRON_SECRET;
-      if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
-        const adminToken = req.headers['x-admin-token'];
-        if (!adminToken && req.ip !== '127.0.0.1' && req.ip !== '::1') {
-          return res.status(401).json({ success: false, error: 'Unauthorized cron execution request' });
+      const isLocal = req.ip === '127.0.0.1' || req.ip === '::1' || req.ip === '::ffff:127.0.0.1';
+      let authorized = false;
+
+      if (cronSecret && authHeader === `Bearer ${cronSecret}`) {
+        authorized = true;
+      } else {
+        const adminAuth = await authenticateAdminRequest(req);
+        if (adminAuth.valid) {
+          authorized = true;
+        } else if (!cronSecret && isLocal) {
+          authorized = true;
         }
       }
 
-      console.log('[AutoBackup] Trigger received for server-side cron backup execution');
-      const count = await checkAndRunScheduledBackups();
+      if (!authorized) {
+        return res.status(401).json({ success: false, error: 'Unauthorized cron execution request' });
+      }
+
+      console.log('[AutoBackup] Trigger received for server-side 24h IST cron backup execution');
+      const forceUserId = typeof req.query?.forceUserId === 'string' ? req.query.forceUserId : undefined;
+      const report = await checkAndRunScheduledBackups(forceUserId);
       return res.json({
         success: true,
-        message: `Cron check finished. Executed ${count} overdue backups.`,
-        timestamp: new Date().toISOString()
+        executed: report.executed,
+        succeeded: report.succeeded,
+        failed: report.failed,
+        results: report.results,
+        message: `Cron check finished: ${report.succeeded}/${report.executed} scheduled backups succeeded.`,
+        timestamp: new Date().toISOString(),
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Cron execution failed' });
@@ -2714,7 +2939,6 @@ app.get("/api/admin/check", async (req, res) => {
   };
 
   app.all('/api/cron/backup', handleCronBackup);
-  app.all('/api/backup/run', handleCronBackup);
 
   // Scheduled job: Run at 08:00 AM on the 1st of every month
   cron.schedule('0 8 1 * *', () => {

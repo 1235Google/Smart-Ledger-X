@@ -1,8 +1,12 @@
 import React from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Cloud, Database, Lock, CheckCircle2, ArrowUpRight, 
-  Sparkles, Zap, ShieldCheck, Activity, Check 
+import { motion } from 'motion/react';
+import {
+  Cloud,
+  Database,
+  Lock,
+  Zap,
+  ShieldCheck,
+  Check,
 } from 'lucide-react';
 import { BackupProgressInfo, BackupService } from '../../lib/backupService';
 
@@ -11,16 +15,16 @@ interface BackupLiveProgressRingProps {
 }
 
 export default function BackupLiveProgressRing({ progress }: BackupLiveProgressRingProps) {
-  const { stage, percentage, message, speedBytesPerSec, uploadedBytes, totalBytes } = progress;
-  
+  const { stage, percentage, message, speedBytesPerSec, uploadedBytes, totalBytes, backupMode } = progress;
+
   const radius = 54;
   const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (percentage / 100) * circumference;
+  const strokeDashoffset = circumference - (Math.min(100, Math.max(0, percentage)) / 100) * circumference;
 
   const isCompleted = stage === 'completed';
 
   const stages = [
-    { key: 'preparing', label: 'Preparing', icon: Database },
+    { key: 'collecting', label: 'Collecting', icon: Database },
     { key: 'encrypting', label: 'Encrypting', icon: Lock },
     { key: 'uploading', label: 'Uploading', icon: Cloud },
     { key: 'verifying', label: 'Verifying', icon: ShieldCheck },
@@ -28,12 +32,19 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
 
   const getCurrentStageIndex = () => {
     switch (stage) {
-      case 'preparing': return 0;
-      case 'encrypting': return 1;
-      case 'uploading': return 2;
+      case 'preparing':
+      case 'collecting':
+        return 0;
+      case 'compressing':
+      case 'encrypting':
+        return 1;
+      case 'uploading':
+        return 2;
       case 'verifying':
-      case 'completed': return 3;
-      default: return 0;
+      case 'completed':
+        return 3;
+      default:
+        return 0;
     }
   };
 
@@ -55,9 +66,7 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
         {/* Left: Animated Progress Ring & Live Stats */}
         <div className="flex items-center gap-6">
           <div className="relative w-32 h-32 flex items-center justify-center flex-shrink-0">
-            {/* SVG Circular Ring */}
             <svg className="w-full h-full transform -rotate-90" viewBox="0 0 128 128">
-              {/* Background track */}
               <circle
                 cx="64"
                 cy="64"
@@ -66,12 +75,11 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
                 strokeWidth="8"
                 fill="transparent"
               />
-              {/* Animated Progress Arc */}
               <circle
                 cx="64"
                 cy="64"
                 r={radius}
-                className="stroke-indigo-400 transition-all duration-500 ease-out"
+                className="stroke-indigo-400 transition-all duration-300 ease-out"
                 strokeWidth="8"
                 strokeDasharray={circumference}
                 strokeDashoffset={strokeDashoffset}
@@ -80,7 +88,6 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
               />
             </svg>
 
-            {/* Centered Percentage / Success Icon */}
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
               {isCompleted ? (
                 <motion.div
@@ -105,31 +112,36 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
 
           {/* Text Descriptions & Live Speed */}
           <div className="space-y-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className={`w-2 h-2 rounded-full ${isCompleted ? 'bg-emerald-400' : 'bg-indigo-400 animate-ping'}`} />
               <h4 className="text-lg font-bold text-white tracking-tight">
-                {isCompleted ? 'Snapshot Verification Succeeded' : 'Cloud Backup in Progress'}
+                {isCompleted ? 'Snapshot Verified & Saved' : 'Cloud Backup in Progress'}
               </h4>
+              {backupMode && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                  {backupMode}
+                </span>
+              )}
             </div>
 
             <p className="text-sm text-slate-300 max-w-md line-clamp-2 leading-relaxed">
-              {message || 'Synchronizing zero-knowledge encrypted ledger payload with Cloud Storage...'}
+              {message || 'Running server-side AES-256-GCM encryption & SHA-256 verification...'}
             </p>
 
             {/* Metrics Chips */}
             <div className="flex items-center gap-2 pt-1 flex-wrap text-xs">
-              {speedBytesPerSec && speedBytesPerSec > 0 && (
+              {speedBytesPerSec && speedBytesPerSec > 0 ? (
                 <div className="px-2.5 py-1 rounded-xl bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 flex items-center gap-1 font-mono font-medium">
                   <Zap size={13} className="text-amber-400" />
                   <span>{BackupService.formatSize(speedBytesPerSec)}/s</span>
                 </div>
-              )}
+              ) : null}
 
-              {uploadedBytes !== undefined && totalBytes !== undefined && totalBytes > 0 && (
+              {uploadedBytes !== undefined && totalBytes !== undefined && totalBytes > 0 ? (
                 <div className="px-2.5 py-1 rounded-xl bg-white/[0.04] border border-white/10 text-slate-300 font-mono">
                   {BackupService.formatSize(uploadedBytes)} / {BackupService.formatSize(totalBytes)}
                 </div>
-              )}
+              ) : null}
             </div>
           </div>
         </div>
@@ -152,9 +164,11 @@ export default function BackupLiveProgressRing({ progress }: BackupLiveProgressR
                     : 'bg-white/[0.02] border-white/[0.06] text-slate-500'
                 }`}
               >
-                <div className={`p-2 rounded-xl ${
-                  isDone ? 'bg-emerald-500/20 text-emerald-400' : isCurrent ? 'bg-indigo-500/30 text-indigo-300 animate-bounce' : 'bg-white/[0.04]'
-                }`}>
+                <div
+                  className={`p-2 rounded-xl ${
+                    isDone ? 'bg-emerald-500/20 text-emerald-400' : isCurrent ? 'bg-indigo-500/30 text-indigo-300 animate-bounce' : 'bg-white/[0.04]'
+                  }`}
+                >
                   <Icon size={16} />
                 </div>
                 <span className="text-xs font-semibold">{st.label}</span>

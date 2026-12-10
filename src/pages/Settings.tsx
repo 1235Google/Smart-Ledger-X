@@ -495,8 +495,12 @@ export default function Settings() {
                               autoBackupEnabled: newEnabled,
                               frequency: '24h'
                             });
+                            BackupService.updateSchedule({
+                              autoBackupEnabled: newEnabled,
+                              frequency: '24h',
+                            }).catch(() => {});
                             if (newEnabled) {
-                              showSuccess('Automatic Backup Enabled', 'Ledger will automatically back up every 24 hours.');
+                              showSuccess('Automatic Backup Enabled', 'Server scheduler will automatically back up every 24 hours (IST).');
                             } else {
                               showInfo('Automatic Backup Disabled', 'Automatic 24-hour backups are turned off.');
                             }

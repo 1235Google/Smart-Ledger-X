@@ -1,4 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef, Suspense } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useStore } from '../context/StoreContext';
 import { PendingMoney } from '../types';
 import { formatDate } from '../lib/utils';
@@ -116,6 +117,7 @@ function CircularProgress({ value }: { value: number }) {
 
 export default function VaultPage() {
   const store = useStore();
+  const navigate = useNavigate();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isVaultLocked, setIsVaultLocked] = useState(true);
   const prefersReducedMotion = useReducedMotion() ?? false;
@@ -236,7 +238,7 @@ export default function VaultPage() {
   const currentMonthPrefix = new Date().toISOString().substring(0, 7);
   
   const monthlyIncome = store.transactions
-    .filter(t => t.type === 'received' && t.date.startsWith(currentMonthPrefix))
+    .filter(t => t.type === 'received' && typeof t.date === 'string' && t.date.startsWith(currentMonthPrefix))
     .reduce((sum, t) => sum + t.amount, 0);
 
   const monthlyPending = store.transactions
@@ -295,7 +297,13 @@ export default function VaultPage() {
         <FaceAuthErrorBoundary onFallback={() => setIsVaultLocked(false)}>
           <FaceUnlock 
             onUnlock={() => setIsVaultLocked(false)} 
-            onCancel={() => window.history.back()}
+            onCancel={() => {
+              if (window.history.length > 1) {
+                navigate(-1);
+              } else {
+                navigate('/');
+              }
+            }}
             title="Secret Vault" 
           />
         </FaceAuthErrorBoundary>

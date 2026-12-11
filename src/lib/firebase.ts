@@ -1,7 +1,9 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { 
   getFirestore, 
-  enableIndexedDbPersistence, 
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc, 
   setDoc,
   getDoc,
@@ -51,7 +53,24 @@ const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 const firestoreDbId = (rawConfig as any).firestoreDatabaseId && (rawConfig as any).firestoreDatabaseId !== '(default)'
   ? (rawConfig as any).firestoreDatabaseId 
   : undefined;
-const db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
+
+let db: ReturnType<typeof getFirestore>;
+if (typeof window !== 'undefined') {
+  try {
+    const cacheConfig = {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    };
+    db = firestoreDbId
+      ? initializeFirestore(app, cacheConfig, firestoreDbId)
+      : initializeFirestore(app, cacheConfig);
+  } catch {
+    db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
+  }
+} else {
+  db = firestoreDbId ? getFirestore(app, firestoreDbId) : getFirestore(app);
+}
 console.log('[Firebase Init] Firestore instance ready. DB ID:', firestoreDbId || '(default)');
 
 // Initialize Auth with browserLocalPersistence from the start so sessions survive refresh & restarts
@@ -97,17 +116,6 @@ if (typeof window !== 'undefined') {
 
 const storage = getStorage(app);
 console.log('[Firebase Init] Storage instance ready');
-
-// Enable Firestore offline IndexedDB persistence safely without crashing on multi-tab
-if (typeof window !== 'undefined') {
-  enableIndexedDbPersistence(db).catch((err) => {
-    if (err.code === 'failed-precondition') {
-      console.warn('[Firebase] Firestore multi-tab persistence notice: Multiple tabs open simultaneously.');
-    } else if (err.code === 'unimplemented') {
-      console.warn('[Firebase] Firestore persistence notice: Browser environment does not support full IndexedDB persistence.');
-    }
-  });
-}
 
 // Auth Provider Setup
 export const googleProvider = new GoogleAuthProvider();

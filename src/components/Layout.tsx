@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { NavLink, Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useRef, useMemo, Suspense } from 'react';
+import { NavLink, Outlet, Link, useLocation } from 'react-router-dom';
 import { 
   LayoutDashboard, 
   Wallet, 
@@ -44,6 +44,8 @@ import SyncStatusBadge from './SyncStatusBadge';
 import SystemModeBanner from './SystemModeBanner';
 import MaintenanceScreen from './MaintenanceScreen';
 import PageTransitionWrapper from './PageTransitionWrapper';
+import ErrorBoundary from './ErrorBoundary';
+import { preloadSidebarRoute, preloadAllSecondarySidebarRoutes } from '../lib/routePreloader';
 
 // Android Material 3 Navigation Bar Items (Mobile Bottom Bar)
 const mobilePrimaryTabs = [
@@ -103,18 +105,22 @@ export default function Layout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [aurexPanelState, setAurexPanelState] = useState<PanelState>('closed');
   const location = useLocation();
-  const navigate = useNavigate();
   const { theme, toggleTheme } = useTheme();
+  const { transactions, systemConfig, isAdminAuthenticated } = useStore();
 
   useEffect(() => {
     setMobileMenuOpen(false);
+    // Reset main viewport scroll cleanly on route switches without affecting sidebar scroll position
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, [location.pathname]);
 
-  const { transactions, systemConfig, isAdminAuthenticated } = useStore();
-
-  if (systemConfig?.mode === 'maintenance' && !isAdminAuthenticated) {
-    return <MaintenanceScreen />;
-  }
+  // Warm up secondary lazy sidebar routes during browser idle time so every sidebar item navigates instantly
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      preloadAllSecondarySidebarRoutes();
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // Count active pending dues for live indicator
   const pendingDuesCount = useMemo(() => {
@@ -146,8 +152,10 @@ export default function Layout() {
     });
   };
 
-  // Close mobile drawer on outside click
+  // Close mobile drawer on outside click (only attach listener while drawer is open)
   useEffect(() => {
+    if (!mobileMenuOpen) return;
+
     const handleClickOutside = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setMobileMenuOpen(false);
@@ -158,12 +166,13 @@ export default function Layout() {
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, []);
+  }, [mobileMenuOpen]);
 
   // Keyboard accessibility: Close mobile drawer on Escape
   useEffect(() => {
+    if (!mobileMenuOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && mobileMenuOpen) {
+      if (e.key === 'Escape') {
         setMobileMenuOpen(false);
       }
     };
@@ -197,6 +206,10 @@ export default function Layout() {
     window.dispatchEvent(new CustomEvent('open-command-palette'));
   };
 
+  if (systemConfig?.mode === 'maintenance' && !isAdminAuthenticated) {
+    return <MaintenanceScreen />;
+  }
+
   return (
     <div className="min-h-[100dvh] bg-[var(--md-sys-color-surface)] text-[var(--md-sys-color-on-surface)] font-sans flex relative transition-colors duration-200">
       
@@ -205,13 +218,14 @@ export default function Layout() {
       {/* ========================================================================= */}
       <aside
         style={{ width: isCollapsed ? 80 : 272 }}
-        className="hidden md:flex flex-col h-screen max-h-screen sticky top-0 bg-[var(--md-sys-color-surface-container-low)] border-r border-[var(--md-sys-color-outline-variant)]/40 flex-shrink-0 z-20 overflow-hidden select-none transition-[width] duration-200 ease-out"
+        className="hidden md:flex flex-col h-screen max-h-screen sticky top-0 bg-[var(--md-sys-color-surface-container-low)] border-r border-[var(--md-sys-color-outline-variant)]/40 flex-shrink-0 z-30 overflow-hidden select-none transition-[width] duration-200 ease-out"
         aria-label="Main Navigation Drawer"
       >
         {/* Sidebar Header with Brand Mark */}
         <div className={cn("p-4 flex items-center shrink-0 border-b border-[var(--md-sys-color-outline-variant)]/30", isCollapsed ? "justify-center flex-col gap-3" : "justify-between")}>
           <Link 
             to="/" 
+            draggable={false}
             aria-label="Smart Ledger Home"
             className="group flex items-center gap-3 outline-none focus-visible:ring-2 focus-visible:ring-[var(--md-sys-color-primary)] rounded-2xl p-1"
           >
@@ -235,6 +249,7 @@ export default function Layout() {
           </Link>
 
           <button
+            type="button"
             onClick={toggleSidebar}
             aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             title={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
@@ -280,10 +295,15 @@ export default function Layout() {
                 <NavLink
                   key={item.path}
                   to={item.path}
+                  end={item.path === '/'}
+                  draggable={false}
+                  onMouseEnter={() => preloadSidebarRoute(item.path)}
+                  onFocus={() => preloadSidebarRoute(item.path)}
+                  onPointerDown={() => preloadSidebarRoute(item.path)}
                   aria-label={item.label}
                   className={({ isActive }) =>
                     cn(
-                      "group relative flex items-center transition-all duration-150 outline-none m3-state-layer",
+                      "group relative flex items-center transition-all duration-150 outline-none m3-state-layer cursor-pointer touch-manipulation",
                       isCollapsed 
                         ? "justify-center h-12 w-12 mx-auto my-1 rounded-2xl" 
                         : "mx-1 px-4 h-12 gap-3.5 rounded-full",
@@ -347,13 +367,14 @@ export default function Layout() {
         <div className="h-14 sm:h-16 flex items-center justify-between px-3 sm:px-4">
           <div className="flex items-center gap-2 min-w-0">
             <button 
+              type="button"
               onClick={() => setMobileMenuOpen(true)} 
               aria-label="Open Full App Menu"
               className="w-10 h-10 flex items-center justify-center text-[var(--md-sys-color-on-surface)] rounded-full hover:bg-[var(--md-sys-color-surface-container-high)] active:scale-95 transition-all shrink-0 m3-state-layer"
             >
               <Menu size={20} />
             </button>
-            <Link to="/" className="flex items-center gap-2 min-w-0">
+            <Link to="/" draggable={false} className="flex items-center gap-2 min-w-0">
               <div className="w-8 h-8 bg-[var(--md-sys-color-primary)] text-[var(--md-sys-color-on-primary)] rounded-xl flex items-center justify-center shadow-xs shrink-0">
                 <Wallet size={16} />
               </div>
@@ -369,6 +390,7 @@ export default function Layout() {
           <div className="flex items-center gap-1.5 shrink-0">
             {/* Theme Toggle Button (Sun / Moon) */}
             <button
+              type="button"
               onClick={toggleTheme}
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
@@ -377,6 +399,7 @@ export default function Layout() {
               {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
             </button>
             <button
+              type="button"
               onClick={openSearch}
               aria-label="Universal Search (Cmd+K)"
               className="w-9 h-9 flex items-center justify-center text-[var(--md-sys-color-on-surface-variant)] hover:text-[var(--md-sys-color-on-surface)] rounded-full hover:bg-[var(--md-sys-color-surface-container-high)] active:scale-95 transition-all shrink-0 m3-state-layer"
@@ -429,6 +452,7 @@ export default function Layout() {
                 <div className="flex items-center gap-1.5 shrink-0">
                   <SyncStatusBadge />
                   <button 
+                    type="button"
                     onClick={() => setMobileMenuOpen(false)} 
                     aria-label="Close Navigation Menu"
                     className="w-9 h-9 flex items-center justify-center text-[var(--md-sys-color-on-surface-variant)] hover:text-[var(--md-sys-color-on-surface)] rounded-full hover:bg-[var(--md-sys-color-surface-container-high)] active:scale-95 transition-all"
@@ -449,11 +473,14 @@ export default function Layout() {
                         <NavLink
                           key={item.path}
                           to={item.path}
+                          end={item.path === '/'}
+                          draggable={false}
+                          onPointerDown={() => preloadSidebarRoute(item.path)}
                           onClick={() => setMobileMenuOpen(false)}
                           aria-label={item.label}
                           className={({ isActive }) =>
                             cn(
-                              "relative flex items-center justify-between px-4 py-3 rounded-full transition-all m3-state-layer",
+                              "relative flex items-center justify-between px-4 py-3 rounded-full transition-all m3-state-layer cursor-pointer touch-manipulation",
                               isActive 
                                 ? "bg-[var(--md-sys-color-secondary-container)] text-[var(--md-sys-color-on-secondary-container)] font-semibold shadow-xs" 
                                 : "text-[var(--md-sys-color-on-surface-variant)] hover:text-[var(--md-sys-color-on-surface)] hover:bg-[var(--md-sys-color-surface-container-high)] font-medium"
@@ -516,6 +543,7 @@ export default function Layout() {
           <div className="flex items-center gap-2.5">
             {/* Theme Toggle (Light / Dark) */}
             <button
+              type="button"
               onClick={toggleTheme}
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
@@ -525,6 +553,7 @@ export default function Layout() {
             </button>
 
             <button 
+              type="button"
               onClick={() => setAurexPanelState('full')}
               className="p-2.5 rounded-full text-[var(--md-sys-color-primary)] hover:bg-[var(--md-sys-color-surface-container-high)] transition-all cursor-pointer active:scale-95 m3-state-layer"
               aria-label="Open Aurex AI"
@@ -547,9 +576,25 @@ export default function Layout() {
         {/* Fast Page Routing Container */}
         <div className="flex-1 w-full pt-[calc(3.5rem+env(safe-area-inset-top,0px))] md:pt-0">
           <div className="w-full max-w-7xl mx-auto p-3 sm:p-6 md:p-8 relative">
-            <PageTransitionWrapper>
-              <Outlet />
-            </PageTransitionWrapper>
+            <ErrorBoundary resetKey={location.pathname} inline>
+              <Suspense
+                fallback={
+                  <div className="w-full space-y-5 py-2 animate-pulse" role="status" aria-label="Loading view">
+                    <div className="h-9 w-56 rounded-2xl bg-[var(--md-sys-color-surface-container-high)]" />
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div className="h-32 rounded-3xl bg-[var(--md-sys-color-surface-container-high)]" />
+                      <div className="h-32 rounded-3xl bg-[var(--md-sys-color-surface-container-high)]" />
+                      <div className="h-32 rounded-3xl bg-[var(--md-sys-color-surface-container-high)]" />
+                    </div>
+                    <div className="h-64 rounded-3xl bg-[var(--md-sys-color-surface-container-high)]" />
+                  </div>
+                }
+              >
+                <PageTransitionWrapper routeKey={location.pathname}>
+                  <Outlet />
+                </PageTransitionWrapper>
+              </Suspense>
+            </ErrorBoundary>
             <div className="h-16 md:hidden pointer-events-none" aria-hidden="true" />
           </div>
         </div>
@@ -568,6 +613,8 @@ export default function Layout() {
               <NavLink
                 key={tab.path}
                 to={tab.path}
+                end={tab.path === '/'}
+                draggable={false}
                 className="flex-1 flex flex-col items-center justify-center py-1 outline-none select-none min-w-0 group"
               >
                 {/* M3 Active Pill Indicator */}
@@ -591,6 +638,7 @@ export default function Layout() {
 
           {/* More Action Button */}
           <button
+            type="button"
             onClick={() => setMobileMenuOpen(true)}
             className="flex-1 flex flex-col items-center justify-center py-1 outline-none select-none min-w-0 group"
             aria-label="More Features"

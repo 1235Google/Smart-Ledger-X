@@ -80,6 +80,9 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
   const timerRef = useRef<any>(null);
   const firestoreUnsubRef = useRef<(() => void) | null>(null);
   const isCompletingRef = useRef<boolean>(false);
+  const sessionIdRef = useRef<string>('');
+  const secureTokenRef = useRef<string>('');
+  const handleStatusUpdateRef = useRef<((docData: any, token: string, sid: string) => Promise<void>) | null>(null);
 
   // Central handler for status updates across Firestore and Socket.IO
   const handleStatusUpdate = useCallback(async (docData: any, token: string, sid: string) => {
@@ -204,8 +207,15 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
     }
   }, [navigate, onSuccess, updateUserProfile]);
 
+  useEffect(() => {
+    handleStatusUpdateRef.current = handleStatusUpdate;
+  }, [handleStatusUpdate]);
+
   // Attach real-time Firestore & optional Socket listener for a given session
   const subscribeToSession = useCallback((sid: string, token: string) => {
+    sessionIdRef.current = sid;
+    secureTokenRef.current = token;
+
     if (socketRef.current && socketRef.current.connected) {
       socketRef.current.emit('join_qr_login', sid);
     }
@@ -217,17 +227,24 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
         (snapshot) => {
           if (snapshot.exists()) {
             const docData = snapshot.data();
-            handleStatusUpdate(docData, token, sid);
+            handleStatusUpdateRef.current?.(docData, token, sid);
           }
         },
-        (err) => {
-          console.warn('[QRLogin] Firestore realtime listener warning:', err?.message || err);
+        (err: any) => {
+          // If Firestore client rules deny unauthenticated reads, detach cleanly and rely on Socket.IO + API
+          if (firestoreUnsubRef.current) {
+            firestoreUnsubRef.current();
+            firestoreUnsubRef.current = null;
+          }
+          if (err?.code !== 'permission-denied') {
+            console.warn('[QRLogin] Firestore realtime listener warning:', err?.message || err);
+          }
         }
       );
     } catch (err) {
       console.warn('[QRLogin] Could not attach Firestore listener:', err);
     }
-  }, [handleStatusUpdate]);
+  }, []);
 
   // Initialize or regenerate QR login session with automatic client-side fallback
   const initSession = useCallback(async () => {
@@ -337,7 +354,9 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
         { merge: true }
       );
     } catch (fsErr: any) {
-      console.warn('[QRLogin] Firestore session write note:', fsErr?.message || fsErr);
+      if (fsErr?.code !== 'permission-denied') {
+        console.warn('[QRLogin] Firestore session write note:', fsErr?.message || fsErr);
+      }
     }
 
     setSessionId(finalSessionId);
@@ -350,7 +369,7 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
     subscribeToSession(finalSessionId, finalSecureToken);
   }, [subscribeToSession]);
 
-  // Socket.IO real-time setup (non-blocking optional enhancement for local/stateful environments)
+  // Socket.IO real-time setup (mount once to avoid disconnect/reconnect churn)
   useEffect(() => {
     const isVercelProd =
       typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app');
@@ -359,7 +378,7 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
     }
 
     const socket = io({
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
       reconnectionAttempts: 3,
       reconnectionDelay: 2000,
       timeout: 4000
@@ -367,29 +386,33 @@ export default function QrLoginCard({ onSuccess, className }: QrLoginCardProps) 
     socketRef.current = socket;
 
     socket.on('connect', () => {
-      if (sessionId) {
-        socket.emit('join_qr_login', sessionId);
+      if (sessionIdRef.current) {
+        socket.emit('join_qr_login', sessionIdRef.current);
       }
     });
 
     socket.on('qr_login_status', (payload) => {
-      if (payload && (!payload.sessionId || payload.sessionId === sessionId)) {
-        handleStatusUpdate(payload, secureToken, sessionId);
+      if (payload && (!payload.sessionId || payload.sessionId === sessionIdRef.current)) {
+        handleStatusUpdateRef.current?.(payload, secureTokenRef.current, sessionIdRef.current);
       }
     });
 
     return () => {
       socket.disconnect();
+      socketRef.current = null;
     };
-  }, [sessionId, secureToken, handleStatusUpdate]);
+  }, []);
 
-  // Lifecycle mount
+  // Lifecycle mount (initialize session once)
   useEffect(() => {
     initSession();
 
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
-      if (firestoreUnsubRef.current) firestoreUnsubRef.current();
+      if (firestoreUnsubRef.current) {
+        firestoreUnsubRef.current();
+        firestoreUnsubRef.current = null;
+      }
     };
   }, [initSession]);
 

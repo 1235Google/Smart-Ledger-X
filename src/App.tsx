@@ -8,30 +8,47 @@ import Layout from './components/Layout';
 import SecurityWrapper from './components/SecurityWrapper';
 import MaintenanceScreen from './components/MaintenanceScreen';
 
-// Lazy load all page routes
-const Dashboard = lazy(() => import('./pages/Dashboard'));
-const CurrentBalance = lazy(() => import('./pages/CurrentBalance'));
-const MoneyReceived = lazy(() => import('./pages/MoneyReceived'));
-const PendingPayments = lazy(() => import('./pages/PendingPayments'));
-const Analytics = lazy(() => import('./pages/Analytics'));
-const Search = lazy(() => import('./pages/Search'));
-const Settings = lazy(() => import('./pages/Settings'));
-const Profile = lazy(() => import('./pages/Profile'));
-const MonthlyReports = lazy(() => import('./pages/MonthlyReports'));
-const Vault = lazy(() => import('./pages/Vault'));
-const Goals = lazy(() => import('./pages/Goals'));
-const Gullak = lazy(() => import('./pages/Gullak'));
-const ImportExport = lazy(() => import('./pages/ImportExport'));
-const Calculator = lazy(() => import('./pages/Calculator'));
-const TimelineReplay = lazy(() => import('./pages/TimelineReplay'));
-const SecurityCenter = lazy(() => import('./pages/SecurityCenter'));
-const FaceUnlockPage = lazy(() => import('./pages/FaceUnlockPage'));
-const BackupDashboard = lazy(() => import('./pages/BackupDashboard'));
-const SmartGuardDashboard = lazy(() => import('./components/smartguard/SmartGuardDashboard'));
-const Notifications = lazy(() => import('./pages/Notifications'));
-const LinkedDevices = lazy(() => import('./pages/LinkedDevices'));
-const Help = lazy(() => import('./pages/Help'));
-const About = lazy(() => import('./pages/About'));
+// Eagerly import core sidebar pages (MONEY, SAVINGS, TOOLS) so React Router v7
+// startTransition never stalls or leaves stale active states while fetching chunks
+import Dashboard from './pages/Dashboard';
+import CurrentBalance from './pages/CurrentBalance';
+import MoneyReceived from './pages/MoneyReceived';
+import PendingPayments from './pages/PendingPayments';
+import MonthlyReports from './pages/MonthlyReports';
+import Gullak from './pages/Gullak';
+import Goals from './pages/Goals';
+import Vault from './pages/Vault';
+import Calculator from './pages/Calculator';
+import Analytics from './pages/Analytics';
+import TimelineReplay from './pages/TimelineReplay';
+
+import {
+  loadSearch,
+  loadSettings,
+  loadProfile,
+  loadImportExport,
+  loadSecurityCenter,
+  loadFaceUnlockPage,
+  loadBackupDashboard,
+  loadSmartGuardDashboard,
+  loadNotifications,
+  loadLinkedDevices,
+  loadHelp,
+  loadAbout,
+} from './lib/routePreloader';
+
+const Search = lazy(loadSearch);
+const Settings = lazy(loadSettings);
+const Profile = lazy(loadProfile);
+const ImportExport = lazy(loadImportExport);
+const SecurityCenter = lazy(loadSecurityCenter);
+const FaceUnlockPage = lazy(loadFaceUnlockPage);
+const BackupDashboard = lazy(loadBackupDashboard);
+const SmartGuardDashboard = lazy(loadSmartGuardDashboard);
+const Notifications = lazy(loadNotifications);
+const LinkedDevices = lazy(loadLinkedDevices);
+const Help = lazy(loadHelp);
+const About = lazy(loadAbout);
 
 // Lazy load admin routes
 const AdminLogin = lazy(() => import('./pages/admin/AdminLogin'));
@@ -144,7 +161,7 @@ function AppRoutes() {
   const location = useLocation();
   
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<AuthLoadingScreen message="Loading page..." />}>
       <Routes location={location}>
         <Route path="/admin" element={
           <PageTransitionWrapper routeKey="/admin">

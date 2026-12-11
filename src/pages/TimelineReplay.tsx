@@ -64,7 +64,9 @@ export default function TimelineReplay() {
     const txByDate: Record<string, number> = {};
     sortedTxs.forEach(tx => {
       if (tx.type === 'pending') return;
-      const dStr = (tx as any).date.split('T')[0];
+      const rawDate = (tx as any).date;
+      if (!rawDate || typeof rawDate !== 'string') return;
+      const dStr = rawDate.split('T')[0];
       if (!txByDate[dStr]) txByDate[dStr] = 0;
       if (tx.type === 'received') txByDate[dStr] += tx.amount;
     });

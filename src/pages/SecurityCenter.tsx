@@ -388,7 +388,9 @@ export default function SecurityCenter() {
       setLoadingLogs(false);
     });
 
-    const socket = io();
+    const socket = io({
+      transports: ['polling', 'websocket']
+    });
     socket.emit('join_user_room', activeUserUid);
 
     socket.on('new_session', (sessionData) => {

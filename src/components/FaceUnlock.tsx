@@ -50,8 +50,8 @@ export default function FaceUnlock({
   const hasAutoPromptedRef = useRef<boolean>(false);
 
   // Core biometric authentication states
-  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(true);
-  const [statusText, setStatusText] = useState<string>("Checking biometric authentication...");
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const [statusText, setStatusText] = useState<string>("Ready for biometric verification");
   const [isMatch, setIsMatch] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSupported, setIsSupported] = useState<boolean>(true);
@@ -342,7 +342,9 @@ export default function FaceUnlock({
         className="vision-glass-elevated max-w-sm w-full rounded-3xl p-6 sm:p-8 flex flex-col items-center relative border border-white/10 shadow-2xl overflow-hidden"
       >
         <button
+          type="button"
           onClick={onCancel || (() => window.history.back())}
+          aria-label="Close unlock prompt"
           className="absolute top-4 right-4 w-8 h-8 rounded-full bg-white/5 hover:bg-white/15 text-slate-400 hover:text-white flex items-center justify-center transition-colors"
         >
           <X size={16} />

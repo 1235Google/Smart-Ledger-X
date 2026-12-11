@@ -54,9 +54,15 @@ class SystemModeService {
             this.fetchFromApi().catch(() => {});
           }
         },
-        (error) => {
-          // Fallback to polling API if firestore listener encounters an error
-          console.warn('[SystemModeService] Firestore listener notice, using API polling fallback:', error);
+        (error: any) => {
+          // Detach failing Firestore listener and fall back cleanly to server API polling
+          if (this.unsubscribeSnapshot) {
+            this.unsubscribeSnapshot();
+            this.unsubscribeSnapshot = null;
+          }
+          if (error?.code !== 'permission-denied') {
+            console.warn('[SystemModeService] Firestore listener notice, using API polling fallback:', error);
+          }
           this.fetchFromApi().catch(() => {});
         }
       );

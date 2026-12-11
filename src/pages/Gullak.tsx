@@ -318,7 +318,7 @@ export default function Gullak() {
       skeletonType="cards"
     >
       <div className="w-full space-y-8 animate-[fade-in-up_0.4s_ease-out_forwards]">
-        {progress >= 100 && <Confetti width={width} height={height} recycle={false} numberOfPieces={500} gravity={0.2} />}
+        {progress >= 100 && <Confetti width={width} height={height} recycle={false} numberOfPieces={500} gravity={0.2} style={{ pointerEvents: 'none' }} />}
       
       {/* Premium Hero Section */}
       <div className="relative overflow-hidden rounded-2xl sm:rounded-[2.5rem] p-5 sm:p-8 md:p-12 bg-[#0A0B10] border border-white/5 shadow-2xl group">

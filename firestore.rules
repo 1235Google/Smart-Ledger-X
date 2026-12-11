@@ -211,11 +211,6 @@ service cloud.firestore {
     // USER DOMAIN PARTITIONING (STRICT MASTER GATE)
     // =========================================================================
 
-    // Users collection list
-    match /users {
-      allow list, read: if true;
-    }
-
     // System accounts & verified administrators bypass rule for all user documents and subcollections
     match /users/{userId}/{allPaths=**} {
       allow read, write, list: if userId == 'system_admin' || userId == 'system_cron' || isAdmin();
@@ -230,11 +225,6 @@ service cloud.firestore {
 
     // User Profile subcollection
     match /users/{userId}/profile/{infoDoc} {
-      allow read: if isOwner(userId);
-      allow delete: if isOwner(userId);
-      allow create, update: if isOwner(userId);
-    }
-    match /users/{userId}/profile {
       allow read: if isOwner(userId);
       allow delete: if isOwner(userId);
       allow create, update: if isOwner(userId);

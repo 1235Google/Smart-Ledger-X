@@ -88,7 +88,7 @@ export default function SecureQrCard({ onSuccess, className, onOpenMobileScanner
   // Socket.IO real-time setup
   useEffect(() => {
     const socket = io({
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
       reconnectionAttempts: 10,
       reconnectionDelay: 1000
     });

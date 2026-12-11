@@ -4,7 +4,7 @@ import { BarChart3, Sparkles } from 'lucide-react';
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { formatCurrency, cn } from '../lib/utils';
 import { motion } from 'motion/react';
-import { startOfDay, startOfWeek, startOfMonth, startOfYear, subMonths, isWithinInterval, parseISO, format, endOfDay, endOfMonth } from 'date-fns';
+import { startOfDay, startOfWeek, startOfMonth, startOfYear, subMonths, isWithinInterval, parseISO, format, endOfDay, endOfMonth, isValid } from 'date-fns';
 import EnterpriseCard from '../components/ui/EnterpriseCard';
 import CountUp from '../components/ui/CountUp';
 import AnimatedButton from '../components/ui/AnimatedButton';
@@ -12,6 +12,12 @@ import DataStateGuard from '../components/ui/DataStateGuard';
 
 type DateFilter = 'today' | 'week' | 'month' | 'lastMonth' | 'year' | 'all';
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6'];
+
+function safeParseDate(value?: string): Date | null {
+  if (!value || typeof value !== 'string') return null;
+  const parsed = parseISO(value);
+  return isValid(parsed) ? parsed : null;
+}
 
 export default function Analytics() {
   const { transactions, dataStatus, dataError, retryFetchData } = useStore();
@@ -57,7 +63,8 @@ export default function Analytics() {
     }
 
     return transactions.filter(t => {
-      const txDate = parseISO(t.type === 'pending' ? t.dueDate : t.date);
+      const txDate = safeParseDate(t.type === 'pending' ? t.dueDate : t.date);
+      if (!txDate) return false;
       return isWithinInterval(txDate, { start, end });
     });
   }, [transactions, filter]);
@@ -94,8 +101,9 @@ export default function Analytics() {
     const expensesByCategory = new Map<string, number>();
     
     filteredTransactions.forEach(t => {
-      const dateStr = t.type === 'pending' ? t.dueDate : t.date;
-      const displayDate = format(parseISO(dateStr), 'MMM dd');
+      const parsedDate = safeParseDate(t.type === 'pending' ? t.dueDate : t.date);
+      if (!parsedDate) return;
+      const displayDate = format(parsedDate, 'MMM dd');
       
       if (!datesMap.has(displayDate)) {
         datesMap.set(displayDate, { date: displayDate, income: 0, expenses: 0, balance: 0 });
@@ -160,7 +168,8 @@ export default function Analytics() {
 
     const getNetWorthForMonth = (month: number, year: number) => {
         const monthTransactions = transactions.filter(t => {
-            const date = parseISO(t.type === 'pending' ? t.dueDate : t.date);
+            const date = safeParseDate(t.type === 'pending' ? t.dueDate : t.date);
+            if (!date) return false;
             return date.getMonth() === month && date.getFullYear() === year;
         });
         const income = monthTransactions.filter(t => t.type === 'received').reduce((sum, t) => sum + t.amount, 0);

@@ -9,7 +9,7 @@ import {
 import { formatCurrency, cn } from '../../lib/utils';
 import { calculateGullakBalance } from '../../lib/gullakAccounting';
 import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../lib/firebase';
+import { db, auth } from '../../lib/firebase';
 
 export interface CalculatedFinancialProfile {
   userId: string;
@@ -203,9 +203,9 @@ export default function SmartFinancialProfileCard() {
     };
   }, [transactions, gullakEntries, savingsGoals, user, userProfile]);
 
-  // Firestore dual-sync
+  // Firestore dual-sync (only when a live Firebase Auth session matches the user UID)
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!user?.uid || !auth.currentUser || auth.currentUser.uid !== user.uid) return;
     
     let isMounted = true;
     const syncProfileData = async () => {

@@ -75,6 +75,31 @@
       "createdAt": "2026-12-13T04:19:07.126Z",
       "expiresAt": "2026-12-13T16:19:07.126Z",
       "revoked": false
+    },
+    "934bc5b483df85d3c85938f4c80e051b0c1400da07a4fa599845f37b06670c70": {
+      "sessionId": "asess_pwd_934bc5b483df",
+      "sessionToken": "934bc5b483df85d3c85938f4c80e051b0c1400da07a4fa599845f37b06670c70",
+      "uid": "admin_master_001",
+      "email": "admin@smartledgerx.io",
+      "role": "Super Admin",
+      "ip": "127.0.0.1",
+      "userAgent": "node",
+      "deviceFingerprint": "password_authenticated_session",
+      "device": "Web Browser on Unknown OS (Unknown)",
+      "browser": "Web Browser",
+      "location": {
+        "status": "unresolvable",
+        "reason": "private_or_local_ip",
+        "lat": null,
+        "lng": null,
+        "city": null,
+        "region": null,
+        "country": null,
+        "source": "approximate_ip"
+      },
+      "createdAt": "2026-12-13T04:52:26.396Z",
+      "expiresAt": "2026-12-13T16:52:26.396Z",
+      "revoked": false
     }
   },
   "trustedDevices": {},

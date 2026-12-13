@@ -609,11 +609,16 @@ function getFirebaseRuntimeConfig(): { projectId: string; storageBucket: string;
   let databaseId = process.env.FIREBASE_DATABASE_ID || '(default)';
 
   try {
-    const candidatePaths = [
+    const candidatePaths: string[] = [
       path.resolve(process.cwd(), 'firebase-applet-config.json'),
-      path.resolve(__dirname, '../firebase-applet-config.json'),
-      path.resolve(__dirname, 'firebase-applet-config.json'),
     ];
+    if (typeof __dirname === 'string') {
+      candidatePaths.push(
+        path.resolve(__dirname, '../firebase-applet-config.json'),
+        path.resolve(__dirname, '../../firebase-applet-config.json'),
+        path.resolve(__dirname, 'firebase-applet-config.json')
+      );
+    }
     for (const cfgPath of candidatePaths) {
       if (fs.existsSync(cfgPath)) {
         const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));

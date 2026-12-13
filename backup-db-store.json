@@ -1,6 +1,99 @@
 {
   "backups": [
     {
+      "id": "bkp_1797137212048_36713bcd",
+      "user_id": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+      "name": "Manual Snapshot (Incremental) • 13 Dec 2026",
+      "file_name": "ledger_bkp_1797137212048_36713bcd.backup",
+      "type": "manual",
+      "backup_mode": "incremental",
+      "parent_backup_id": "bkp_1797137140764_25c60df4",
+      "base_backup_id": "bkp_1797137140764_25c60df4",
+      "delta_stats": {
+        "changedRecords": 34,
+        "deletedRecords": 0,
+        "unchangedRecords": 2
+      },
+      "status": "verified",
+      "started_at": "2026-12-13T04:46:52.048Z",
+      "completed_at": "2026-12-13T04:46:53.122Z",
+      "ist_date": "13 Dec 2026",
+      "ist_time": "10:16 am IST",
+      "duration_ms": 1074,
+      "size_bytes": 3327,
+      "raw_size_bytes": 10925,
+      "checksum_sha256": "c72e9c248f1bde47d91aff958f7101203674fcec1b04a2dca598a8ab377d8249",
+      "payload_checksum_sha256": "6d5795093fec6626d67063dc7236a23ca2c9e1439e922201e0f627797d503c86",
+      "encryption_version": "AES-256-GCM",
+      "compression": "GZIP-Lv6",
+      "storage_path": "/app/applet/backup_storage/A8ee5sAYx7WCSAJt8ruhFPyOBf63/ledger_bkp_1797137212048_36713bcd.backup",
+      "cloud_providers": [
+        "server-vault"
+      ],
+      "supabase_path": null,
+      "firebase_storage_path": null,
+      "firestore_synced": false,
+      "firestore_chunk_count": 0,
+      "error_message": null,
+      "error_stage": null,
+      "record_counts": {
+        "transactions": 2,
+        "customers": 0,
+        "savingsGoals": 0,
+        "gullakEntries": 22,
+        "investments": 0,
+        "reports": 9,
+        "settings": 1
+      },
+      "records_total": 33,
+      "last_restored_at": null,
+      "job_id": "job_1797137212045_13eb766b"
+    },
+    {
+      "id": "bkp_1797137140764_25c60df4",
+      "user_id": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+      "name": "Scheduled Auto Backup (Full) • 13 Dec 2026",
+      "file_name": "ledger_bkp_1797137140764_25c60df4.backup",
+      "type": "automatic",
+      "backup_mode": "full",
+      "parent_backup_id": null,
+      "base_backup_id": "bkp_1797137140764_25c60df4",
+      "status": "verified",
+      "started_at": "2026-12-13T04:45:40.764Z",
+      "completed_at": "2026-12-13T04:45:40.879Z",
+      "ist_date": "13 Dec 2026",
+      "ist_time": "10:15 am IST",
+      "duration_ms": 115,
+      "size_bytes": 3938,
+      "raw_size_bytes": 12170,
+      "checksum_sha256": "8e917984d65c817a18d9efb67fccf2555007ce77cbba908e8293c0224576a1d5",
+      "payload_checksum_sha256": "9d363b10f6ed09f218e2624c9696f5026430d415f43653e53e22c98b60c5e710",
+      "encryption_version": "AES-256-GCM",
+      "compression": "GZIP-Lv6",
+      "storage_path": "/app/applet/backup_storage/A8ee5sAYx7WCSAJt8ruhFPyOBf63/ledger_bkp_1797137140764_25c60df4.backup",
+      "cloud_providers": [
+        "server-vault"
+      ],
+      "supabase_path": null,
+      "firebase_storage_path": null,
+      "firestore_synced": false,
+      "firestore_chunk_count": 0,
+      "error_message": null,
+      "error_stage": null,
+      "record_counts": {
+        "transactions": 2,
+        "customers": 0,
+        "savingsGoals": 0,
+        "gullakEntries": 22,
+        "investments": 0,
+        "reports": 9,
+        "settings": 1
+      },
+      "records_total": 33,
+      "last_restored_at": null,
+      "job_id": "job_1797137140763_81f97a9f"
+    },
+    {
       "id": "backup_1791350749149_286e3082",
       "user_id": "system_admin",
       "name": "Manual Snapshot • 07 Oct 2026",
@@ -198,14 +291,219 @@
     },
     "A8ee5sAYx7WCSAJt8ruhFPyOBf63": {
       "user_id": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
-      "frequency_hours": 24,
-      "preferred_time": "02:00",
-      "timezone": "Asia/Kolkata",
       "enabled": true,
-      "last_run_at": null,
-      "next_run_at": "2026-10-08T05:25:38.993Z"
+      "frequency_hours": 24,
+      "retention_limit": "unlimited",
+      "preferred_time_ist": "02:00",
+      "timezone": "Asia/Kolkata",
+      "last_run_at": "2026-12-13T04:46:53.122Z",
+      "last_success_at": "2026-12-13T04:46:53.122Z",
+      "next_run_at": "2026-12-14T04:46:53.122Z",
+      "last_status": "success",
+      "last_error": null,
+      "retry_count": 0,
+      "next_retry_at": null,
+      "created_at": "2026-12-13T04:46:23.314Z",
+      "updated_at": "2026-12-13T04:46:53.122Z"
     }
   },
-  "manifests": {},
-  "jobs": {}
+  "manifests": {
+    "A8ee5sAYx7WCSAJt8ruhFPyOBf63": {
+      "lastFullBackupId": "bkp_1797137140764_25c60df4",
+      "lastBackupId": "bkp_1797137212048_36713bcd",
+      "backupsSinceFull": 1,
+      "recordHashes": {
+        "transactions": {
+          "abb705f0-4a85-4c33-b977-8221674c54c1": "fd530989ba5c8f3a6b1446b52ddb564e743597b8a3dd76dbc40c799fda069bf0",
+          "f7031832-3499-4e2a-b181-01f6008ca583": "a9e1314b7df99b4c275794d90e03cf35ef72987debb7c6a5cb6b58b0e945c9f2"
+        },
+        "customers": {},
+        "gullakEntries": {
+          "6f2d1a1f-4be8-40f7-b48d-c28ba92a2903": "1961157d198cd26c487eccc3c33e335905b5b85a00f4fae4e8ca5863a94a3937",
+          "d8e4667b-303d-42e9-aee4-6fe84ea5891a": "b722f2713e7982f88558ada906f584d51e923d3ba4a5250373719241d9242537",
+          "6086d3e6-32af-4dc2-8745-ca6e012f663a": "6a918f90ab1182d8e0a760fe763940f7169124201e4c582b42b85225eee86da2",
+          "d7d0cca8-d913-45dc-bdde-6e06b45978f1": "8e4d188369326ab8b420bc400c817fa03164832943c82c8f2c5125a7eb586ae7",
+          "82c1b62e-23fb-4ecd-8793-6d51e25fabfb": "832ba0662f58486547359df8062ed2d8ed26055b457895d2e8bb1ee11b6df013",
+          "1a45526d-1f88-40d5-a9c8-bba1802ff3fd": "2b028b13740575cbdbe9b9bb8f59e2916dc6b2b8ce9633bc534a277f4dda712a",
+          "4dba7ae5-ec4f-4859-8899-095cb06fef54": "6dcacea35b397d1a812393639942884de158a1d12624b0033598b20d29ce7481",
+          "dd48b29c-a81b-492f-a1c6-a5321ac14098": "51d4e273aa3de160a01a08d8bdfb41eb675723ff749c69974ef8d65b943971ca",
+          "86cddd5e-6199-4cc0-81a5-95f5115d90a6": "c58c75a161d210489294f02daf1412c826773e0988dd1bbb253094605f03542c",
+          "f0aa3e2e-f992-4577-ad3a-c746e8f56a75": "8cc53b294edc892a5b64fd0649c82f2a2afe71aeb22ca75cf0a08257dae1cb4f",
+          "74910e32-df34-498b-8857-eb45123a228a": "671f9d97c6a40bc56c31871b4cc38cf32fbf319cf17f72b47fe7b9c7c3b46d47",
+          "b00fc056-dd96-4af3-9e41-a00cddaf3862": "a9f6b8ef30fbd1f3df397abd2745ada9a4a9d9aaf816892879622f10a20e6747",
+          "55f89059-45cd-4a19-b739-7098c9a83fd5": "3ebfb91b6e5597a5e267f26dcd233e5bddb81c0f981a427a676e8794de6c3229",
+          "48652981-773f-44bb-a6bb-80847706569d": "c8913853392edb8828f6ad4c0235513c4129b71bfe1772d53e0dec4cce63b98c",
+          "f3b3e6ec-2d9f-4274-85e3-75a6049ea877": "9884cf9412db65e4c855dbc9bafc9aa6ffcea3d95deafe39d03b0dba553e3532",
+          "e50261c7-a720-4a21-ab72-e312bf652ecd": "1f6398a6369b0e05417492bb1932f3ec23c21efff30a4517d56b33fb24046391",
+          "acd721b4-e7f0-42ad-b854-1b61ad10e6b3": "faaf9f4bb0ec0e36b8ed5a3f4997f3656eb657f95eee11979d350ff2c32629dc",
+          "42b64cf7-63f7-43af-8cdb-ea3c1356dd31": "ad5fe6c850f190763c1dabef208e372dd64b6dfcb3c065fe9132b48ea03c053f",
+          "77e9ad04-1575-4c69-8ffa-c4b48f6e916b": "1f1534d06075af06e361524a09a254ad36bf7624e61ab075b790bd7dc14547c3",
+          "829b8a34-3a4e-466b-94ac-13b2f3752b06": "b23abfa045d3f5536022fb2af45b6608f52657ddb66f1cb529cf8aa559644eb8",
+          "3b3d43c8-2fe4-4bc4-9443-2a6310304dde": "109d6ff1caa2ff37ea9bbaf295de67c9bf1dcbd09a51a8a7e6bfb96325cc26cc",
+          "960c5c15-0429-4ed8-b150-a6b712c5ce56": "45308140569dc3eede231ac19a0bbd73f92d150252ed5a18f474bed357c9e921"
+        },
+        "savingsGoals": {},
+        "investments": {},
+        "generatedReports": {
+          "1790499293377": "7052ef3e7e1b115374882582c4eb959880c29528f7a86aeca4c7bd6ec5bded58",
+          "1789367847102": "ff91891ab1c4da51620ea3fefddb86b92ea7a71f7a76d0a21db03b2d663f68b1",
+          "1789104841483": "e463033d222d4e26edda3359d54fdcc1d2bd5c060be8901680d8b00aed0d1833",
+          "1789104050366": "7780a080eee6a02c03e105217baa4e9afda54beeb5e85f2f5633643b642d160b",
+          "1789102664851": "cd62ae9761ccd13f3c0c1037a6fddc17b3f9aa65d664f5cf4eb4bc8c4331efa0",
+          "1788949314692": "1f03913974d2eeb3e250c56bcaff7f7762815e43c2f19b04b010802ea2431836",
+          "1788770077652": "e0bb2125b3ddfcd4f8b0b79bb40508b1e455a0b8eb32c2123becc439b271ee11",
+          "1788704154609": "66741cf5f529469465abf0a2de02142a19ed09d65ac30163e8cad85874fe9313",
+          "1788663264354": "8c007a4ffa4c54127fd5b7fe6662a5fb9897989a5457758fa34c5b6f5b0af83c"
+        },
+        "financeHabits": {},
+        "automationRules": {},
+        "securityLogs": {
+          "2a00695c-1124-40dd-b864-d62b82456d20": "989cca8eb00c4766917894d629824c465d2a32478b166c22332fa93c0427f61b"
+        },
+        "emailHistory": {
+          "0863df7f-a95d-409f-b1a0-14795b461939": "9dfa68235304971f2c32bd9bd7e280b9bde9f7b4a388784130cd16e0370a9643",
+          "21b1ef46-8b51-4b04-a5a9-98cee84e1de4": "36b335ecb80d142ad4e9e673401ff2b0665f2e8b8b3e79d0fa5587174eef3d9f"
+        }
+      },
+      "scalarHash": "4ab38fa30850de39afe05dd10b8b35d25f962fbdb6c32909b750d2977a1dc381",
+      "updatedAt": "2026-12-13T04:46:52.059Z"
+    }
+  },
+  "jobs": {
+    "job_1797137140763_81f97a9f": {
+      "jobId": "job_1797137140763_81f97a9f",
+      "userId": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+      "stage": "completed",
+      "percentage": 100,
+      "message": "Backup verified (SHA-256 OK) in 0.12s",
+      "uploadedBytes": 3938,
+      "totalBytes": 3938,
+      "speedBytesPerSec": 33373,
+      "startedAt": "2026-12-13T04:45:40.764Z",
+      "updatedAt": "2026-12-13T04:45:40.882Z",
+      "elapsedMs": 118,
+      "completed": true,
+      "backupId": "bkp_1797137140764_25c60df4",
+      "backupMode": "full",
+      "cloudProviders": [
+        "server-vault"
+      ],
+      "success": true,
+      "error": null,
+      "errorStage": null,
+      "backup": {
+        "id": "bkp_1797137140764_25c60df4",
+        "user_id": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+        "name": "Scheduled Auto Backup (Full) • 13 Dec 2026",
+        "file_name": "ledger_bkp_1797137140764_25c60df4.backup",
+        "type": "automatic",
+        "backup_mode": "full",
+        "parent_backup_id": null,
+        "base_backup_id": "bkp_1797137140764_25c60df4",
+        "status": "verified",
+        "started_at": "2026-12-13T04:45:40.764Z",
+        "completed_at": "2026-12-13T04:45:40.879Z",
+        "ist_date": "13 Dec 2026",
+        "ist_time": "10:15 am IST",
+        "duration_ms": 115,
+        "size_bytes": 3938,
+        "raw_size_bytes": 12170,
+        "checksum_sha256": "8e917984d65c817a18d9efb67fccf2555007ce77cbba908e8293c0224576a1d5",
+        "payload_checksum_sha256": "9d363b10f6ed09f218e2624c9696f5026430d415f43653e53e22c98b60c5e710",
+        "encryption_version": "AES-256-GCM",
+        "compression": "GZIP-Lv6",
+        "storage_path": "/app/applet/backup_storage/A8ee5sAYx7WCSAJt8ruhFPyOBf63/ledger_bkp_1797137140764_25c60df4.backup",
+        "cloud_providers": [
+          "server-vault"
+        ],
+        "supabase_path": null,
+        "firebase_storage_path": null,
+        "firestore_synced": false,
+        "firestore_chunk_count": 0,
+        "error_message": null,
+        "error_stage": null,
+        "record_counts": {
+          "transactions": 2,
+          "customers": 0,
+          "savingsGoals": 0,
+          "gullakEntries": 22,
+          "investments": 0,
+          "reports": 9,
+          "settings": 1
+        },
+        "records_total": 33,
+        "job_id": "job_1797137140763_81f97a9f"
+      }
+    },
+    "job_1797137212045_13eb766b": {
+      "jobId": "job_1797137212045_13eb766b",
+      "userId": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+      "stage": "completed",
+      "percentage": 100,
+      "message": "Backup verified (SHA-256 OK) in 1.07s",
+      "uploadedBytes": 3327,
+      "totalBytes": 3327,
+      "speedBytesPerSec": 3086,
+      "startedAt": "2026-12-13T04:46:52.046Z",
+      "updatedAt": "2026-12-13T04:46:53.124Z",
+      "elapsedMs": 1078,
+      "completed": true,
+      "backupId": "bkp_1797137212048_36713bcd",
+      "backupMode": "incremental",
+      "cloudProviders": [
+        "server-vault"
+      ],
+      "success": true,
+      "error": null,
+      "errorStage": null,
+      "backup": {
+        "id": "bkp_1797137212048_36713bcd",
+        "user_id": "A8ee5sAYx7WCSAJt8ruhFPyOBf63",
+        "name": "Manual Snapshot (Incremental) • 13 Dec 2026",
+        "file_name": "ledger_bkp_1797137212048_36713bcd.backup",
+        "type": "manual",
+        "backup_mode": "incremental",
+        "parent_backup_id": "bkp_1797137140764_25c60df4",
+        "base_backup_id": "bkp_1797137140764_25c60df4",
+        "status": "verified",
+        "started_at": "2026-12-13T04:46:52.048Z",
+        "completed_at": "2026-12-13T04:46:53.122Z",
+        "ist_date": "13 Dec 2026",
+        "ist_time": "10:16 am IST",
+        "duration_ms": 1074,
+        "size_bytes": 3327,
+        "raw_size_bytes": 10925,
+        "checksum_sha256": "c72e9c248f1bde47d91aff958f7101203674fcec1b04a2dca598a8ab377d8249",
+        "payload_checksum_sha256": "6d5795093fec6626d67063dc7236a23ca2c9e1439e922201e0f627797d503c86",
+        "encryption_version": "AES-256-GCM",
+        "compression": "GZIP-Lv6",
+        "storage_path": "/app/applet/backup_storage/A8ee5sAYx7WCSAJt8ruhFPyOBf63/ledger_bkp_1797137212048_36713bcd.backup",
+        "cloud_providers": [
+          "server-vault"
+        ],
+        "supabase_path": null,
+        "firebase_storage_path": null,
+        "firestore_synced": false,
+        "firestore_chunk_count": 0,
+        "error_message": null,
+        "error_stage": null,
+        "record_counts": {
+          "transactions": 2,
+          "customers": 0,
+          "savingsGoals": 0,
+          "gullakEntries": 22,
+          "investments": 0,
+          "reports": 9,
+          "settings": 1
+        },
+        "records_total": 33,
+        "job_id": "job_1797137212045_13eb766b",
+        "delta_stats": {
+          "changedRecords": 34,
+          "deletedRecords": 0,
+          "unchangedRecords": 2
+        }
+      }
+    }
+  }
 }

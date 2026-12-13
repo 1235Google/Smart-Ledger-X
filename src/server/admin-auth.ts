@@ -1,8 +1,12 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 
-const SECURITY_FILE = path.join(process.cwd(), 'admin_security.json');
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const SECURITY_FILE = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'smartledger-admin-security.json')
+  : path.join(process.cwd(), 'admin_security.json');
 const SALT = 'smartledger_central_admin_salt_2026';
 
 interface AttemptTracker {

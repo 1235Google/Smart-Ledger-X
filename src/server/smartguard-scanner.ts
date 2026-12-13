@@ -618,10 +618,13 @@ async function executeScanWorker(scanId: string, userId: string, mode: 'quick' |
   }
 }
 
-setInterval(() => {
-  for (const [scanId, scan] of scanMemoryStore.entries()) {
-    if (scan.status === 'queued' && !activeScans.get(scanId)) {
-      setImmediate(() => executeScanWorker(scanId, scan.userId, scan.mode));
+if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const scannerInterval = setInterval(() => {
+    for (const [scanId, scan] of scanMemoryStore.entries()) {
+      if (scan.status === 'queued' && !activeScans.get(scanId)) {
+        setImmediate(() => executeScanWorker(scanId, scan.userId, scan.mode));
+      }
     }
-  }
-}, 2000);
+  }, 2000);
+  scannerInterval.unref?.();
+}

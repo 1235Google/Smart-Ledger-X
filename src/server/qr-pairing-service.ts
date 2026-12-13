@@ -133,47 +133,50 @@ function saveStore() {
 // Initial load
 loadStore();
 
-// Prune expired sessions and nonces every 60s
-setInterval(() => {
-  const now = Date.now();
-  let modified = false;
+// Prune expired sessions and nonces every 30s (persistent servers only)
+if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const pruneInterval = setInterval(() => {
+    const now = Date.now();
+    let modified = false;
 
-  for (const [id, sess] of Object.entries(store.activeSessions)) {
-    if (now > sess.expiresAt && sess.status === 'waiting') {
-      sess.status = 'expired';
-      store.auditLogs.unshift({
-        id: `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-        sessionId: sess.sessionId,
-        timestamp: new Date().toISOString(),
-        status: 'EXPIRED',
-        desktopName: sess.desktopName,
-        desktopOs: sess.os,
-        desktopBrowser: sess.browser,
-        ip: sess.ip,
-        country: sess.country || 'Unknown',
-        location: sess.location,
-        reason: 'Session timed out after 120 seconds without mobile scan'
-      });
-      modified = true;
+    for (const [id, sess] of Object.entries(store.activeSessions)) {
+      if (now > sess.expiresAt && sess.status === 'waiting') {
+        sess.status = 'expired';
+        store.auditLogs.unshift({
+          id: `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          sessionId: sess.sessionId,
+          timestamp: new Date().toISOString(),
+          status: 'EXPIRED',
+          desktopName: sess.desktopName,
+          desktopOs: sess.os,
+          desktopBrowser: sess.browser,
+          ip: sess.ip,
+          country: sess.country || 'Unknown',
+          location: sess.location,
+          reason: 'Session timed out after 120 seconds without mobile scan'
+        });
+        modified = true;
+      }
+      // Remove completed/expired sessions older than 15 minutes
+      if (now - sess.createdAt > 15 * 60 * 1000) {
+        delete store.activeSessions[id];
+        modified = true;
+      }
     }
-    // Remove completed/expired sessions older than 15 minutes
-    if (now - sess.createdAt > 15 * 60 * 1000) {
-      delete store.activeSessions[id];
-      modified = true;
-    }
-  }
 
-  for (const [nonce, exp] of Object.entries(store.usedNonces)) {
-    if (now > exp) {
-      delete store.usedNonces[nonce];
-      modified = true;
+    for (const [nonce, exp] of Object.entries(store.usedNonces)) {
+      if (now > exp) {
+        delete store.usedNonces[nonce];
+        modified = true;
+      }
     }
-  }
 
-  if (modified) {
-    saveStore();
-  }
-}, 30000);
+    if (modified) {
+      saveStore();
+    }
+  }, 30000);
+  pruneInterval.unref?.();
+}
 
 /**
  * Sign payload cryptographically using server HMAC-SHA256

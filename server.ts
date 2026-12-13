@@ -168,13 +168,13 @@ const AUTHORIZED_ADMIN_EMAILS = [
 ];
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const httpServer = http.createServer(app);
 const io = new SocketIOServer(httpServer, {
   cors: { origin: "*", methods: ["GET", "POST"] }
 });
 
-// Accurately resolve client IP behind Google Cloud Run / Nginx reverse proxies
+// Accurately resolve client IP behind Google Cloud Run / Vercel / Nginx reverse proxies
 app.set("trust proxy", true);
 
 // Security Headers Middleware
@@ -196,15 +196,31 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: '15mb' }));
 
-// Initialize server-side scheduled jobs registry & continuous 24/7 background cron
-try {
-  initJobsStorage();
-  startAutoRestoreMonitor();
-  startScheduledReportsWorker();
-} catch (e) {
-  console.error("SERVER INITIALIZATION ERROR:", e);
+// Public Health Check Endpoint (verifies Express backend initialization in Preview & Production)
+app.get('/api/health', (_req, res) => {
+  res.status(200).json({
+    success: true,
+    status: 'ok',
+    expressReady: true,
+    runtime: IS_SERVERLESS ? 'serverless' : 'persistent-server',
+    nodeVersion: process.version,
+    timestamp: new Date().toISOString(),
+    backupDiagnostics: getCloudStorageDiagnostics(),
+  });
+});
+
+// Initialize server-side scheduled jobs registry & continuous background workers
+// ONLY on persistent servers (serverless runtimes rely on platform cron like Vercel Cron)
+if (!IS_SERVERLESS) {
+  try {
+    initJobsStorage();
+    startAutoRestoreMonitor();
+    startScheduledReportsWorker();
+  } catch (e) {
+    console.error("SERVER INITIALIZATION ERROR:", e);
+  }
 }
 
 
@@ -3002,14 +3018,12 @@ app.get("/api/admin/check", async (req, res) => {
 
   app.all('/api/cron/backup', handleCronBackup);
 
-  // Scheduled job: Run at 08:00 AM on the 1st of every month
-  cron.schedule('0 8 1 * *', () => {
-    console.log("Running scheduled monthly report generation (Cron)...");
-    // In a real application, you would query Firebase for all users with emailSettings.enabled = true,
-    // calculate their income for the past month, and send the email using transporter.sendMail().
-    // For this environment, since we use local storage without a centralized database, the scheduled
-    // logic is purely theoretical.
-  });
+  // Scheduled job: Run at 08:00 AM on the 1st of every month (persistent servers only)
+  if (!IS_SERVERLESS) {
+    cron.schedule('0 8 1 * *', () => {
+      console.log("Running scheduled monthly report generation (Cron)...");
+    });
+  }
 
   io.on('connection', (socket) => {
     socket.on('join_user_room', (userId) => {

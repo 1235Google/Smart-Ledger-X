@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { 
   Search, 
   Plus, 
@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { formatCurrency, formatDate, cn } from '../lib/utils';
+import { getDeviceSession } from '../lib/deviceAuthSession';
 
 type SearchCategory = 'all' | 'transactions' | 'pending' | 'people' | 'navigation' | 'actions' | 'ai';
 
@@ -58,6 +59,7 @@ export default function CommandPalette() {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
+  const location = useLocation();
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -66,7 +68,12 @@ export default function CommandPalette() {
     return () => clearTimeout(handler);
   }, [query]);
 
-  const { transactions, customers, savingsGoals, gullakEntries, userProfile } = useStore();
+  const { user, isAuthenticated, transactions, customers, savingsGoals, gullakEntries, userProfile } = useStore();
+  const isPaletteEnabled =
+    Boolean(user || isAuthenticated || getDeviceSession()) &&
+    location.pathname !== '/landing' &&
+    location.pathname !== '/privacy' &&
+    location.pathname !== '/login';
 
   // Navigation pages list
   const navItems = useMemo<SearchResultItem[]>(() => [
@@ -449,6 +456,11 @@ export default function CommandPalette() {
 
   // Listeners for shortcuts and custom open event
   useEffect(() => {
+    if (!isPaletteEnabled) {
+      if (isOpen) setIsOpen(false);
+      return;
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -491,7 +503,7 @@ export default function CommandPalette() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('open-command-palette', handleCustomOpen);
     };
-  }, [isOpen, filteredResults, selectedIndex]);
+  }, [isPaletteEnabled, isOpen, filteredResults, selectedIndex]);
 
   useEffect(() => {
     if (isOpen) {
@@ -504,6 +516,7 @@ export default function CommandPalette() {
   const keySequenceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
+    if (!isPaletteEnabled) return;
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
       // Don't trigger if user is typing in an input or textarea
       const activeEl = document.activeElement as HTMLElement | null;
@@ -592,7 +605,7 @@ export default function CommandPalette() {
       window.removeEventListener('keydown', handleGlobalShortcuts);
       if (keySequenceTimerRef.current) clearTimeout(keySequenceTimerRef.current);
     };
-  }, [allItems, isOpen]);
+  }, [isPaletteEnabled, allItems, isOpen]);
 
   useEffect(() => {
     setSelectedIndex(0);

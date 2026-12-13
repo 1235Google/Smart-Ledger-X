@@ -15,11 +15,55 @@ export interface AuthErrorInfo {
  * Classifies raw Firebase/Storage/Network errors into user-friendly error messages
  */
 export function classifyBackupError(error: any): AuthErrorInfo {
-  const code = (error?.code || '').toLowerCase();
-  const rawMsg = (error?.message || String(error || '')).toLowerCase();
+  const code = String(error?.code || '').toLowerCase();
+  const exactMessage = String(error?.message || error || '').trim();
+  const rawMsg = exactMessage.toLowerCase();
+
+  // Backend gateway / API unavailable
+  if (
+    code === 'backend_unavailable' ||
+    rawMsg.includes('serverless gateway') ||
+    rawMsg.includes('backend failed to initialize') ||
+    rawMsg.includes('not mounted on the serverless api gateway')
+  ) {
+    return {
+      code: 'BACKEND_UNAVAILABLE',
+      title: 'Backup Backend Unavailable',
+      message: exactMessage || 'The Smart Ledger backup backend service is currently unavailable. Please retry shortly.',
+      canRetry: true,
+      actionLabel: 'Retry Backup',
+    };
+  }
+
+  // Request timeout
+  if (code === 'request_timeout' || rawMsg.includes('timed out') || rawMsg.includes('timeout')) {
+    return {
+      code: 'REQUEST_TIMEOUT',
+      title: 'Backup Request Timed Out',
+      message: exactMessage || 'The backup request exceeded the server timeout window. Please retry.',
+      canRetry: true,
+      actionLabel: 'Retry Backup',
+    };
+  }
+
+  // Duplicate concurrent backup lock
+  if (code === 'backup_already_running' || rawMsg.includes('already in progress') || rawMsg.includes('already running')) {
+    return {
+      code: 'BACKUP_ALREADY_RUNNING',
+      title: 'Backup Already Running',
+      message: exactMessage || 'A backup operation is already running for your account. Please wait for it to finish.',
+      canRetry: false,
+    };
+  }
 
   // Network unavailable
-  if (!navigator.onLine || code.includes('network') || rawMsg.includes('network') || rawMsg.includes('offline') || rawMsg.includes('failed to fetch')) {
+  if (
+    (typeof navigator !== 'undefined' && !navigator.onLine) ||
+    code.includes('network') ||
+    rawMsg.includes('network') ||
+    rawMsg.includes('offline') ||
+    rawMsg.includes('failed to fetch')
+  ) {
     return {
       code: 'NETWORK_UNAVAILABLE',
       title: 'Network Unavailable',
@@ -43,6 +87,7 @@ export function classifyBackupError(error: any): AuthErrorInfo {
   // Session expired / Not authenticated
   if (
     code.includes('unauthenticated') ||
+    code.includes('session_expired') ||
     code.includes('auth/user-token-expired') ||
     code.includes('auth/invalid-user-token') ||
     code.includes('auth/user-not-found') ||
@@ -53,20 +98,20 @@ export function classifyBackupError(error: any): AuthErrorInfo {
     return {
       code: 'SESSION_EXPIRED',
       title: 'Session Expired',
-      message: 'Your secure session has expired or is not recognized. Please sign in again.',
+      message: exactMessage || 'Your secure session has expired or is not recognized. Please sign in again.',
       canRetry: true,
       actionLabel: 'Sign In Again',
     };
   }
 
   // Cloud permission denied
-  if (code.includes('permission-denied') || rawMsg.includes('permission denied') || code.includes('storage/unauthorized')) {
+  if (code.includes('permission-denied') || rawMsg.includes('permission denied') || rawMsg.includes('permission_denied') || code.includes('storage/unauthorized')) {
     return {
       code: 'PERMISSION_DENIED',
       title: 'Cloud Permission Denied',
-      message: 'Access to this secure backup vault was denied by security rules for your user ID.',
+      message: exactMessage || 'Access to this secure backup vault was denied by security rules for your user ID.',
       canRetry: true,
-      actionLabel: 'Verify Permissions',
+      actionLabel: 'Retry Backup',
     };
   }
 
@@ -75,30 +120,48 @@ export function classifyBackupError(error: any): AuthErrorInfo {
     return {
       code: 'QUOTA_EXCEEDED',
       title: 'Storage Quota Exceeded',
-      message: 'Your cloud storage quota has been reached. Please delete older backups to free space.',
+      message: exactMessage || 'Your cloud storage quota has been reached. Please delete older backups to free space.',
       canRetry: true,
-      actionLabel: 'Manage Backups',
+      actionLabel: 'Retry Backup',
     };
   }
 
-  // Backup upload failed
-  if (code.includes('storage/retry-limit-exceeded') || code.includes('storage/canceled') || rawMsg.includes('upload failed') || rawMsg.includes('storage upload')) {
+  // Integrity / SHA-256 verification failure
+  if (rawMsg.includes('sha-256') || rawMsg.includes('checksum') || rawMsg.includes('integrity') || rawMsg.includes('decrypt')) {
+    return {
+      code: 'VERIFICATION_FAILED',
+      title: 'Backup Verification Failed',
+      message: exactMessage,
+      canRetry: true,
+      actionLabel: 'Retry Backup',
+    };
+  }
+
+  // Cloud upload / missing cloud storage credentials
+  if (
+    code.includes('storage/retry-limit-exceeded') ||
+    code.includes('storage/canceled') ||
+    rawMsg.includes('cloud upload failed') ||
+    rawMsg.includes('upload failed') ||
+    rawMsg.includes('storage upload') ||
+    rawMsg.includes('bucket')
+  ) {
     return {
       code: 'UPLOAD_FAILED',
-      title: 'Backup Upload Failed',
-      message: 'Cloud Storage upload did not complete within the timeout limit. Please retry.',
+      title: 'Cloud Upload Failed',
+      message: exactMessage || 'Cloud Storage upload did not complete. Please check storage configuration and retry.',
       canRetry: true,
       actionLabel: 'Retry Upload',
     };
   }
 
-  // Generic fallback
+  // Generic fallback preserving exact server error message
   return {
-    code: 'UNKNOWN_ERROR',
-    title: 'Backup Operation Notice',
-    message: error?.message || 'An unexpected error occurred during the backup operation.',
+    code: 'BACKUP_ERROR',
+    title: 'Backup Failed',
+    message: exactMessage || 'An unexpected error occurred during the backup operation.',
     canRetry: true,
-    actionLabel: 'Try Again',
+    actionLabel: 'Retry Backup',
   };
 }
 

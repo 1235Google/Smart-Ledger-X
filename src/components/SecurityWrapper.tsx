@@ -5,7 +5,7 @@ import { ensureAuthPersistence } from '../lib/firebase';
 import LockScreen from './LockScreen';
 import { ShieldCheck } from 'lucide-react';
 import { useGlobalShortcuts } from '../hooks/useGlobalShortcuts';
-import { isDeviceUnlocked, setDeviceUnlocked } from '../lib/deviceAuthSession';
+import { getDeviceSession, isDeviceUnlocked, setDeviceUnlocked } from '../lib/deviceAuthSession';
 
 interface SecurityWrapperProps {
   children: React.ReactNode;
@@ -145,6 +145,16 @@ export default function SecurityWrapper({ children }: SecurityWrapperProps) {
 
   // 0. Admin routes bypass normal app lock screen
   if (location.pathname.startsWith('/admin')) {
+    return <>{children}</>;
+  }
+
+  // 0b. Public homepage & privacy routes pass through immediately when no signed-in session exists
+  const isPublicRoute =
+    location.pathname === '/privacy' ||
+    location.pathname === '/landing' ||
+    ((location.pathname === '/' || location.pathname === '') && !activeUser && !getDeviceSession());
+
+  if (isPublicRoute) {
     return <>{children}</>;
   }
 

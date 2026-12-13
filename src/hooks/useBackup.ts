@@ -144,7 +144,7 @@ export function useBackup() {
   }, []);
 
   // Load synchronized status + history directly from authoritative backend
-  const loadBackups = useCallback(async (isManualRefresh = false) => {
+  const loadBackups = useCallback(async (isManualRefresh = false, preserveError = false) => {
     if (!isMountedRef.current) return;
 
     if (isManualRefresh) setIsRefreshing(true);
@@ -155,7 +155,9 @@ export function useBackup() {
       if (isMountedRef.current) {
         setServerSummary(summary);
         setBackups(Array.isArray(summary.backups) ? summary.backups : []);
-        setErrorInfo(null);
+        if (!preserveError) {
+          setErrorInfo(null);
+        }
       }
     } catch (err: any) {
       if (isMountedRef.current) {
@@ -203,7 +205,7 @@ export function useBackup() {
     setErrorInfo(null);
     setLastRunResult(null);
     setProgressInfo({
-      stage: 'preparing',
+      stage: 'collecting',
       percentage: 5,
       message: 'Starting secure backend backup job...',
     });
@@ -224,7 +226,7 @@ export function useBackup() {
 
       if (isMountedRef.current) {
         // Refresh full backend status summary so metrics, 7d count, IST timestamps & health sync immediately
-        await loadBackups(false);
+        await loadBackups(false, false);
 
         const backupSize = BackupService.formatSize(newBackup.size || newBackup.fileSize);
         const modeLabel = newBackup.backupMode === 'incremental' ? 'Incremental' : 'Full';
@@ -267,20 +269,25 @@ export function useBackup() {
       const classified = classifyBackupError(err);
       if (isMountedRef.current) {
         setErrorInfo(classified);
-        setProgressInfo({ stage: 'failed', percentage: 0, message: classified.message });
+        setProgressInfo({
+          stage: 'failed',
+          percentage: 0,
+          message: err?.message || classified.message,
+          errorStage: err?.stage || null,
+        });
         setLastRunResult({
           success: false,
           message: err?.message || classified.message,
         });
         showError('Backup Failed', err?.message || classified.message);
-        await loadBackups(false).catch(() => {});
+        await loadBackups(false, true).catch(() => {});
 
         setTimeout(() => {
           if (isMountedRef.current) {
             setIsCreating(false);
             setProgressInfo({ stage: 'idle', percentage: 0, message: '' });
           }
-        }, 2000);
+        }, 2500);
       }
       throw err;
     }

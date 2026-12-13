@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useStore } from '../context/StoreContext';
-import { Loader2, Mail, Lock, ArrowRight, CheckCircle2, AlertCircle, ShieldCheck, Wallet, Eye, EyeOff, Sparkles, ScanFace, Smartphone } from 'lucide-react';
+import { Loader2, Mail, Lock, ArrowLeft, ArrowRight, CheckCircle2, AlertCircle, ShieldCheck, Wallet, Eye, EyeOff, Sparkles, ScanFace, Smartphone } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { 
   loginWithGoogle, 
-  loginWithEmail, 
+  loginWithEmail,
+  registerWithEmail,
   requestPasswordReset, 
   checkRedirectResult,
   formatAuthError 
@@ -37,10 +38,22 @@ export default function Login() {
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [resetSent, setResetSent] = useState(false);
-  const [loginTab, setLoginTab] = useState<'qr' | 'standard'>('qr');
+  const [searchParams] = useSearchParams();
+  const isSignupMode = searchParams.get('mode') === 'signup';
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>(isSignupMode ? 'signup' : 'signin');
+  const [loginTab, setLoginTab] = useState<'qr' | 'standard'>(isSignupMode ? 'standard' : 'qr');
   const [scannerModalOpen, setScannerModalOpen] = useState(false);
   const [scannerPresetSessionId, setScannerPresetSessionId] = useState('');
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (isSignupMode) {
+      setAuthMode('signup');
+      setLoginTab('standard');
+    } else {
+      setAuthMode('signin');
+    }
+  }, [isSignupMode]);
 
   // Detect whether Face Unlock is registered on this device
   useEffect(() => {
@@ -200,8 +213,10 @@ export default function Login() {
 
     setLoading(true);
     try {
-      const cred = await loginWithEmail(cleanEmail, cleanPassword);
-      if (isSupabaseConfigured()) {
+      const cred = authMode === 'signup'
+        ? await registerWithEmail(cleanEmail, cleanPassword)
+        : await loginWithEmail(cleanEmail, cleanPassword);
+      if (isSupabaseConfigured() && authMode === 'signin') {
         try {
           await loginWithSupabaseEmail(cleanEmail, cleanPassword);
         } catch (sbErr) {}
@@ -294,18 +309,41 @@ export default function Login() {
 
         {/* Polished Glassmorphic Container */}
         <div className="relative rounded-[32px] border border-white/15 bg-[#0e1220]/90 backdrop-blur-2xl shadow-[0_24px_70px_rgba(0,0,0,0.85)] p-6 sm:p-8 overflow-hidden">
+          <div className="mb-4 flex items-center justify-between relative z-10">
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-white transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to Home</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                const nextMode = authMode === 'signup' ? 'signin' : 'signup';
+                setAuthMode(nextMode);
+                if (nextMode === 'signup') setLoginTab('standard');
+                setError('');
+              }}
+              className="text-xs font-semibold text-cyan-400 hover:text-cyan-300 transition-colors"
+            >
+              {authMode === 'signup' ? 'Already have an account? Sign In' : 'Create free account'}
+            </button>
+          </div>
           
           {/* Card Header & Brand */}
           <div className="mb-6 text-center relative z-10">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-500/20 text-cyan-300 text-xs font-bold tracking-wider uppercase mb-3">
               <Sparkles size={13} className="text-cyan-400" />
-              <span>SmartLedgerX &bull; Secure Access</span>
+              <span>Smart Ledger &bull; Secure Access</span>
             </div>
             <h2 className="text-[28px] sm:text-[32px] font-extrabold tracking-tight text-white mb-1.5 font-sans">
-              Welcome Back
+              {authMode === 'signup' ? 'Create Your Account' : 'Welcome Back'}
             </h2>
             <p className="text-[13px] text-slate-400 font-medium max-w-xs mx-auto">
-              Choose your preferred method to access your encrypted financial ledger.
+              {authMode === 'signup'
+                ? 'Start tracking your income, expenses, and monthly reports for free.'
+                : 'Choose your preferred method to access your encrypted financial ledger.'}
             </p>
           </div>
 
@@ -478,7 +516,7 @@ export default function Login() {
                       {loading ? (
                         <Loader2 className="w-5 h-5 animate-spin" />
                       ) : (
-                        <span>Sign in &rarr;</span>
+                        <span>{authMode === 'signup' ? 'Create Account →' : 'Sign in →'}</span>
                       )}
                     </button>
                   </div>

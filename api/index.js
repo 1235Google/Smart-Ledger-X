@@ -1,21 +1,39 @@
 import crypto from "crypto";
+import { createRequire } from "module";
 import QRCode from "qrcode";
 import { UAParser } from "ua-parser-js";
 
+const require = createRequire(import.meta.url);
 const HMAC_SECRET = process.env.QR_HMAC_SECRET || 'smartledgerx_quantum_qr_auth_secret_2026';
 const inMemorySessions = new Map();
 
 let expressApp = null;
+let lastLoadError = null;
+
 async function getExpressApp() {
   if (expressApp) return expressApp;
-  try {
-    const mod = await import('../dist/server.cjs');
-    expressApp = mod.default || mod;
-    return expressApp;
-  } catch (err) {
-    console.warn('[Vercel API Gateway] Using built-in serverless router fallback:', err?.message);
-    return null;
+  lastLoadError = null;
+
+  const candidates = ['./_server.cjs', '../dist/server.cjs'];
+  const errors = [];
+
+  for (const candidate of candidates) {
+    try {
+      const mod = require(candidate);
+      const resolved = mod?.default || mod;
+      if (typeof resolved === 'function') {
+        expressApp = resolved;
+        return expressApp;
+      }
+      errors.push(`${candidate}: module did not export an Express handler function`);
+    } catch (err) {
+      errors.push(`${candidate}: ${err?.message || String(err)}`);
+    }
   }
+
+  lastLoadError = errors.join(' | ');
+  console.error('[Vercel API Gateway] Failed to load Express backend bundle:', lastLoadError);
+  return null;
 }
 
 function parseBody(req) {
@@ -163,7 +181,7 @@ export default async function handler(req, res) {
   if (urlPath === '/api/auth/qr-login/authorize' && req.method === 'POST') {
     try {
       const body = parseBody(req);
-      const { sessionId, secureToken, user } = body;
+      const { sessionId, user } = body;
       if (!sessionId || !user?.uid) {
         return res.status(400).json({ success: false, error: 'Missing sessionId or user payload' });
       }
@@ -256,14 +274,16 @@ export default async function handler(req, res) {
     return res.status(200).json({ success: true, session });
   }
 
-  // Delegate all other /api/* routes to the bundled Express server
+  // Delegate all other /api/* routes (including /api/backup/* and /api/cron/backup) to the bundled Express server
   const app = await getExpressApp();
   if (app) {
     return app(req, res);
   }
 
-  return res.status(200).json({
-    success: true,
-    note: 'Serverless gateway active'
+  // NEVER return HTTP 200 with a fake success payload when the backend bundle fails to load.
+  return res.status(503).json({
+    success: false,
+    code: 'BACKEND_UNAVAILABLE',
+    error: `Smart Ledger API backend failed to initialize (${lastLoadError || 'server bundle missing'}). Please redeploy with npm run build.`,
   });
 }

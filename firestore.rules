@@ -290,6 +290,11 @@ service cloud.firestore {
       allow read, write: if isOwner(userId) && isValidId(configDoc);
     }
 
+    // User Backup live job progress subcollection
+    match /users/{userId}/backup_jobs/{jobId} {
+      allow read, write: if isOwner(userId) && isValidId(jobId);
+    }
+
     // User Login History subcollection
     match /users/{userId}/loginHistory/{historyId} {
       allow get: if isOwner(userId) && isValidId(historyId) && isSystemReadAllowed();

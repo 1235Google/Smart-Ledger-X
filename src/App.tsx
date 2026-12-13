@@ -21,6 +21,7 @@ import Vault from './pages/Vault';
 import Calculator from './pages/Calculator';
 import Analytics from './pages/Analytics';
 import TimelineReplay from './pages/TimelineReplay';
+import LandingPage from './pages/LandingPage';
 
 import {
   loadSearch,
@@ -75,6 +76,7 @@ const AdminSecurityDashboard = lazy(() => import('./pages/admin/AdminSecurityDas
 
 const Login = lazy(() => import('./pages/Login'));
 const MobileQrLogin = lazy(() => import('./pages/MobileQrLogin'));
+const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'));
 
 import { getDeviceSession } from './lib/deviceAuthSession';
 
@@ -121,6 +123,38 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }
 
   return <>{children}</>;
+}
+
+/**
+ * RootLayoutGate:
+ * - Unauthenticated visitors at exact "/" see the public Smart Ledger homepage (<LandingPage />).
+ * - Authenticated users at "/" (or any nested app route) enter the existing <Layout /> & <Dashboard />.
+ * - Unauthenticated visitors hitting nested protected routes (/balance, /pending, etc.) redirect to /login.
+ */
+function RootLayoutGate() {
+  const location = useLocation();
+  const { user, isAuthenticated, authLoading, isAuthReady, systemConfig, isAdminAuthenticated } = useStore();
+  const hasDeviceSession = Boolean(getDeviceSession());
+  const hasAuthenticatedUser = Boolean(user || isAuthenticated || hasDeviceSession);
+  const isExactRoot = location.pathname === '/' || location.pathname === '';
+
+  if (systemConfig?.mode === 'maintenance' && !isAdminAuthenticated) {
+    return <MaintenanceScreen />;
+  }
+
+  if (isExactRoot && !hasAuthenticatedUser) {
+    return <LandingPage />;
+  }
+
+  if ((authLoading || !isAuthReady) && !hasDeviceSession) {
+    return <AuthLoadingScreen message="Verifying authentication session..." />;
+  }
+
+  if (!hasAuthenticatedUser) {
+    return <Navigate to="/login" replace />;
+  }
+
+  return <Layout />;
 }
 
 /**
@@ -222,12 +256,11 @@ function AppRoutes() {
             <MobileQrLogin />
           </PageTransitionWrapper>
         } />
-        <Route path="/" element={
-          <ProtectedRoute>
-            <Layout />
-          </ProtectedRoute>
-        }>
+        <Route path="/privacy" element={<PrivacyPolicy />} />
+        <Route path="/landing" element={<LandingPage />} />
+        <Route path="/" element={<RootLayoutGate />}>
           <Route index element={<Dashboard />} />
+          <Route path="dashboard" element={<Dashboard />} />
           <Route path="balance" element={<CurrentBalance />} />
           <Route path="received" element={<MoneyReceived />} />
           <Route path="sent" element={<Navigate to="/received" replace />} />
@@ -266,7 +299,8 @@ function AppRoutes() {
  * the initial brand animation duration has elapsed.
  */
 function MainAppContent() {
-  const { authLoading, isAuthReady } = useStore();
+  const { authLoading, isAuthReady, user, isAuthenticated } = useStore();
+  const location = useLocation();
   const [minSplashDone, setMinSplashDone] = React.useState(false);
 
   React.useEffect(() => {
@@ -277,8 +311,17 @@ function MainAppContent() {
     return () => clearTimeout(timer);
   }, []);
 
-  // While authLoading is true or initial splash duration is running, show SplashScreen
-  const isInitializing = authLoading || !isAuthReady || !minSplashDone;
+  const hasDeviceSession = Boolean(getDeviceSession());
+  const isPublicHomepageOrLegal =
+    location.pathname === '/privacy' ||
+    location.pathname === '/landing' ||
+    ((location.pathname === '/' || location.pathname === '') &&
+      !hasDeviceSession &&
+      !user &&
+      !isAuthenticated);
+
+  // Skip the brand splash on public landing & privacy pages for instant first paint
+  const isInitializing = !isPublicHomepageOrLegal && (authLoading || !isAuthReady || !minSplashDone);
 
   if (isInitializing) {
     return <SplashScreen onComplete={() => {}} />;

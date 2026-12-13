@@ -18,6 +18,7 @@ export interface BackupProgressInfo {
   uploadedBytes?: number;
   totalBytes?: number;
   elapsedMs?: number;
+  errorStage?: string | null;
 }
 
 export interface BackupStats {
@@ -38,6 +39,18 @@ export interface BackupStats {
   lastError: string | null;
 }
 
+export interface CloudStorageDiagnostics {
+  runtime: 'serverless' | 'persistent-server';
+  encryptionKeyConfigured: boolean;
+  firebaseProjectId: string | null;
+  firebaseStorageBucket: string | null;
+  firebaseAdminReady: boolean;
+  supabaseConfigured: boolean;
+  supabaseBucket: string;
+  serverVaultPath: string;
+  schedulerActive: boolean;
+}
+
 export interface ServerBackupStatusSummary {
   success: boolean;
   userId: string;
@@ -53,6 +66,8 @@ export interface ServerBackupStatusSummary {
     next_run_at: string | null;
     last_status: 'success' | 'failed' | 'pending';
     last_error: string | null;
+    retry_count?: number;
+    next_retry_at?: string | null;
   };
   isRunning: boolean;
   activeJobId: string | null;
@@ -74,6 +89,7 @@ export interface ServerBackupStatusSummary {
   failureCount7d: number;
   checksumVerified: boolean;
   encryptionScheme: string;
+  storageDiagnostics?: CloudStorageDiagnostics;
   backups: BackupMetadata[];
 }
 
@@ -87,6 +103,83 @@ export interface RestoreResult {
 }
 
 const IST_TIMEZONE = 'Asia/Kolkata';
+
+// ============================================================================
+// SAFE FETCH + STRICT RESPONSE VALIDATION
+// ============================================================================
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs = 25_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(`Backup request timed out after ${Math.round(timeoutMs / 1000)}s while waiting for server response.`);
+      (timeoutErr as any).code = 'REQUEST_TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function parseApiJson(res: Response, endpointLabel: string): Promise<any> {
+  const rawText = await res.text();
+  if (!rawText) {
+    const err = new Error(`Backup API (${endpointLabel}) returned an empty response (HTTP ${res.status}).`);
+    (err as any).code = 'INVALID_API_RESPONSE';
+    throw err;
+  }
+
+  let data: any;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    const preview = rawText.trim().slice(0, 120).replace(/\s+/g, ' ');
+    const err = new Error(
+      `Backup API (${endpointLabel}) returned a non-JSON response (HTTP ${res.status}): ${preview || 'unexpected server output'}`
+    );
+    (err as any).code = res.status >= 500 ? 'BACKEND_UNAVAILABLE' : 'INVALID_API_RESPONSE';
+    throw err;
+  }
+
+  // Explicitly catch misconfigured gateway fallback instead of letting HTTP 200 silently corrupt UI state
+  if (data && data.note === 'Serverless gateway active') {
+    const err = new Error(
+      'Backup backend service is not mounted on the serverless API gateway (received gateway placeholder instead of backup engine).'
+    );
+    (err as any).code = 'BACKEND_UNAVAILABLE';
+    throw err;
+  }
+
+  if (data && data.code === 'BACKEND_UNAVAILABLE') {
+    const err = new Error(data.error || 'Smart Ledger backup backend is temporarily unavailable.');
+    (err as any).code = 'BACKEND_UNAVAILABLE';
+    throw err;
+  }
+
+  return data;
+}
+
+function isValidStatusSummary(data: any): data is ServerBackupStatusSummary {
+  return Boolean(
+    data &&
+      typeof data === 'object' &&
+      data.success === true &&
+      typeof data.userId === 'string' &&
+      typeof data.healthStatus === 'string' &&
+      Array.isArray(data.backups)
+  );
+}
 
 // ============================================================================
 // AUTH HEADERS & CLIENT LEDGER SNAPSHOT COLLECTION
@@ -129,7 +222,9 @@ async function getBackupAuthHeaders(): Promise<Record<string, string>> {
     }
   }
 
-  throw new Error('Authentication required. Please sign in to access cloud backups.');
+  const err = new Error('Authentication required. Please sign in to access cloud backups.');
+  (err as any).code = 'SESSION_EXPIRED';
+  throw err;
 }
 
 /**
@@ -181,7 +276,7 @@ function collectClientLedgerSnapshot(uid?: string): Record<string, any> | undefi
 }
 
 // ============================================================================
-// BACKUP SERVICE (REAL BACKEND PIPELINE + LIVE JOB POLLING)
+// BACKUP SERVICE (REAL BACKEND PIPELINE + LIVE JOB POLLING / SERVERLESS SYNC)
 // ============================================================================
 
 export class BackupService {
@@ -196,16 +291,27 @@ export class BackupService {
    */
   static async getStatusSummary(): Promise<ServerBackupStatusSummary> {
     const headers = await getBackupAuthHeaders();
-    const res = await fetch('/api/backup/status', {
-      method: 'GET',
-      headers,
-      credentials: 'include',
-    });
-    const data = await res.json();
+    const res = await fetchWithTimeout(
+      '/api/backup/status',
+      {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+      },
+      20_000
+    );
+    const data = await parseApiJson(res, '/api/backup/status');
     if (!res.ok || !data.success) {
-      throw new Error(data.error || `Failed to load backup status (HTTP ${res.status})`);
+      const err = new Error(data.error || `Failed to load backup status (HTTP ${res.status})`);
+      (err as any).code = data.code || (res.status === 401 ? 'SESSION_EXPIRED' : 'STATUS_FETCH_FAILED');
+      throw err;
     }
-    return data as ServerBackupStatusSummary;
+    if (!isValidStatusSummary(data)) {
+      const err = new Error('Backup status API returned an incomplete payload. Please verify the backend deployment.');
+      (err as any).code = 'INVALID_API_RESPONSE';
+      throw err;
+    }
+    return data;
   }
 
   /**
@@ -213,21 +319,48 @@ export class BackupService {
    */
   static async listBackups(limit = 50): Promise<BackupMetadata[]> {
     const headers = await getBackupAuthHeaders();
-    const res = await fetch(`/api/backup/history?limit=${encodeURIComponent(String(limit))}`, {
-      method: 'GET',
-      headers,
-      credentials: 'include',
-    });
-    const data = await res.json();
-    if (!res.ok || !data.success) {
+    const res = await fetchWithTimeout(
+      `/api/backup/history?limit=${encodeURIComponent(String(limit))}`,
+      {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+      },
+      20_000
+    );
+    const data = await parseApiJson(res, '/api/backup/history');
+    if (!res.ok || !data.success || !Array.isArray(data.backups)) {
       throw new Error(data.error || `Failed to fetch backup history (HTTP ${res.status})`);
     }
-    return Array.isArray(data.backups) ? (data.backups as BackupMetadata[]) : [];
+    return data.backups as BackupMetadata[];
   }
 
   /**
-   * Execute a real encrypted, compressed, SHA-256-verified backup on the backend
-   * with live job progress polling (no simulated progress or fake success).
+   * Fetch cloud storage provider diagnostics from backend
+   */
+  static async getDiagnostics(): Promise<CloudStorageDiagnostics> {
+    const headers = await getBackupAuthHeaders();
+    const res = await fetchWithTimeout(
+      '/api/backup/diagnostics',
+      {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+      },
+      15_000
+    );
+    const data = await parseApiJson(res, '/api/backup/diagnostics');
+    if (!res.ok || !data.success || !data.diagnostics) {
+      throw new Error(data.error || `Failed to load storage diagnostics (HTTP ${res.status})`);
+    }
+    return data.diagnostics as CloudStorageDiagnostics;
+  }
+
+  /**
+   * Execute a real encrypted, compressed, SHA-256-verified backup on the backend.
+   * Supports BOTH:
+   * - Persistent Node/Express async execution (HTTP 202 + live /api/backup/job/:jobId polling)
+   * - Serverless awaited execution (HTTP 200 with completed: true + verified backup record)
    */
   static async createBackup(
     type: BackupType = 'manual',
@@ -239,7 +372,9 @@ export class BackupService {
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new Error('Internet connection is offline. Please reconnect and try again.');
+      const err = new Error('Internet connection is offline. Please reconnect and try again.');
+      (err as any).code = 'NETWORK_UNAVAILABLE';
+      throw err;
     }
 
     this.isLocked = true;
@@ -249,59 +384,132 @@ export class BackupService {
       const ledgerSnapshot = options?.ledgerSnapshot || collectClientLedgerSnapshot(uid);
 
       onProgress?.({
-        stage: 'preparing',
+        stage: 'collecting',
         percentage: 5,
         message: 'Connecting to secure backend backup engine...',
       });
 
-      // Start asynchronous real backup job on backend
-      const startRes = await fetch('/api/backup/run-now', {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({
-          type,
-          async: true,
-          forceFull: Boolean(options?.forceFull),
-          ledgerSnapshot,
-        }),
-      });
+      const startRes = await fetchWithTimeout(
+        '/api/backup/run-now',
+        {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({
+            type,
+            async: true,
+            forceFull: Boolean(options?.forceFull),
+            ledgerSnapshot,
+          }),
+        },
+        65_000
+      );
 
-      const startData = await startRes.json();
+      const startData = await parseApiJson(startRes, '/api/backup/run-now');
 
       if (startRes.status === 409) {
-        throw new Error(startData.error || 'A backup is already running for your account.');
+        const err = new Error(startData.error || 'A backup is already running for your account.');
+        (err as any).code = 'BACKUP_ALREADY_RUNNING';
+        throw err;
       }
-      if (!startRes.ok || !startData.success || !startData.jobId) {
-        throw new Error(startData.error || `Failed to start backup job (HTTP ${startRes.status})`);
+
+      if (!startRes.ok || !startData.success) {
+        const stageSuffix = startData.errorStage ? ` (stage: ${startData.errorStage})` : '';
+        const err = new Error(
+          `${startData.error || `Backup execution failed (HTTP ${startRes.status})`}${stageSuffix}`
+        );
+        (err as any).code = startData.code || (startRes.status === 401 ? 'SESSION_EXPIRED' : 'BACKUP_EXECUTION_FAILED');
+        (err as any).stage = startData.errorStage || null;
+        throw err;
+      }
+
+      // Case A: Backend executed & verified the full pipeline synchronously (e.g., Vercel Serverless runtime)
+      if (startData.completed === true && startData.backup) {
+        const backupRecord = startData.backup as BackupMetadata;
+        const jobInfo = startData.job || {};
+        onProgress?.({
+          stage: 'completed',
+          percentage: 100,
+          message:
+            jobInfo.message ||
+            `Backup verified (SHA-256 OK)${backupRecord.durationFormatted ? ` in ${backupRecord.durationFormatted}` : ''}`,
+          backupMode: backupRecord.backupMode,
+          uploadedBytes: jobInfo.uploadedBytes ?? backupRecord.size,
+          totalBytes: jobInfo.totalBytes ?? backupRecord.size,
+          speedBytesPerSec: jobInfo.speedBytesPerSec,
+          elapsedMs: jobInfo.elapsedMs ?? backupRecord.durationMs,
+        });
+        if (typeof window !== 'undefined' && backupRecord.createdAt) {
+          localStorage.setItem('smart_ledger_last_backup_time', backupRecord.createdAt);
+        }
+        return backupRecord;
+      }
+
+      // Case B: Backend started an asynchronous job (HTTP 202) — require a real jobId to poll
+      if (!startData.jobId || typeof startData.jobId !== 'string') {
+        const err = new Error(
+          startData.error ||
+            'Backup API did not return a valid job ID or verified backup record. Please verify backend deployment.'
+        );
+        (err as any).code = 'INVALID_API_RESPONSE';
+        throw err;
+      }
+
+      if (startData.job) {
+        onProgress?.({
+          stage: startData.job.stage || 'collecting',
+          percentage: typeof startData.job.percentage === 'number' ? startData.job.percentage : 10,
+          message: startData.job.message || 'Collecting Smart Ledger records...',
+          backupMode: startData.job.backupMode,
+          uploadedBytes: startData.job.uploadedBytes,
+          totalBytes: startData.job.totalBytes,
+          speedBytesPerSec: startData.job.speedBytesPerSec,
+          elapsedMs: startData.job.elapsedMs,
+        });
       }
 
       const jobId: string = startData.jobId;
       const pollTimeoutMs = 90_000;
       const pollStartedAt = Date.now();
+      let transientPollFailures = 0;
 
       // Poll real backend job progress until verified completion or failure
       while (Date.now() - pollStartedAt < pollTimeoutMs) {
-        const pollRes = await fetch(`/api/backup/job/${encodeURIComponent(jobId)}`, {
-          method: 'GET',
-          headers,
-          credentials: 'include',
-        });
-
-        if (!pollRes.ok) {
-          const errBody = await pollRes.json().catch(() => ({}));
-          throw new Error(errBody.error || `Lost connection while tracking backup progress (HTTP ${pollRes.status})`);
+        let pollRes: Response;
+        try {
+          pollRes = await fetchWithTimeout(
+            `/api/backup/job/${encodeURIComponent(jobId)}`,
+            {
+              method: 'GET',
+              headers,
+              credentials: 'include',
+            },
+            15_000
+          );
+        } catch (pollErr: any) {
+          transientPollFailures++;
+          if (transientPollFailures <= 2) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
+            continue;
+          }
+          throw pollErr;
         }
 
-        const pollData = await pollRes.json();
-        const job = pollData.job;
+        const pollData = await parseApiJson(pollRes, `/api/backup/job/${jobId}`);
+        if (!pollRes.ok || !pollData.success) {
+          throw new Error(
+            pollData.error || `Lost connection while tracking backup progress (HTTP ${pollRes.status})`
+          );
+        }
 
+        transientPollFailures = 0;
+        const job = pollData.job;
         if (!job) {
           throw new Error('Backup job status missing from server response.');
         }
 
         onProgress?.({
-          stage: job.stage || 'preparing',
+          stage: job.stage || 'collecting',
           percentage: typeof job.percentage === 'number' ? job.percentage : 0,
           message: job.message || 'Processing cloud backup...',
           backupMode: job.backupMode,
@@ -309,23 +517,31 @@ export class BackupService {
           totalBytes: job.totalBytes,
           speedBytesPerSec: job.speedBytesPerSec,
           elapsedMs: job.elapsedMs,
+          errorStage: job.errorStage || null,
         });
 
         if (job.completed) {
           if (job.success && job.backup) {
-            // Confirm backend verified status before returning success
             if (typeof window !== 'undefined' && job.backup.createdAt) {
               localStorage.setItem('smart_ledger_last_backup_time', job.backup.createdAt);
             }
             return job.backup as BackupMetadata;
           }
-          throw new Error(job.error || 'Backup failed during upload or SHA-256 verification.');
+          const stageSuffix = job.errorStage ? ` (stage: ${job.errorStage})` : '';
+          const failErr = new Error(
+            `${job.error || 'Backup failed during upload or SHA-256 verification.'}${stageSuffix}`
+          );
+          (failErr as any).code = 'BACKUP_EXECUTION_FAILED';
+          (failErr as any).stage = job.errorStage || null;
+          throw failErr;
         }
 
-        await new Promise((resolve) => setTimeout(resolve, 220));
+        await new Promise((resolve) => setTimeout(resolve, 250));
       }
 
-      throw new Error('Backup timed out while awaiting server verification.');
+      const timeoutErr = new Error('Backup timed out while awaiting server verification.');
+      (timeoutErr as any).code = 'REQUEST_TIMEOUT';
+      throw timeoutErr;
     } finally {
       this.isLocked = false;
     }
@@ -344,13 +560,16 @@ export class BackupService {
     error?: string;
   }> {
     const headers = await getBackupAuthHeaders();
-    const res = await fetch(`/api/backup/${encodeURIComponent(backupId)}/verify`, {
-      method: 'GET',
-      headers,
-      credentials: 'include',
-    });
-    const data = await res.json();
-    return data;
+    const res = await fetchWithTimeout(
+      `/api/backup/${encodeURIComponent(backupId)}/verify`,
+      {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+      },
+      25_000
+    );
+    return await parseApiJson(res, `/api/backup/${backupId}/verify`);
   }
 
   /**
@@ -371,13 +590,17 @@ export class BackupService {
       onProgress?.('Authenticating & locating encrypted snapshot archive...', 15);
       onProgress?.('Verifying SHA-256 checksum & decrypting on secure backend...', 45);
 
-      const res = await fetch(`/api/backup/${encodeURIComponent(backupId)}/restore`, {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-      });
+      const res = await fetchWithTimeout(
+        `/api/backup/${encodeURIComponent(backupId)}/restore`,
+        {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+        },
+        45_000
+      );
 
-      const data = await res.json();
+      const data = await parseApiJson(res, `/api/backup/${backupId}/restore`);
       if (!res.ok || !data.success || !data.restoredState) {
         throw new Error(data.error || `Restore failed (HTTP ${res.status})`);
       }
@@ -402,12 +625,16 @@ export class BackupService {
    */
   static async deleteBackup(backupId: string, _fileName?: string): Promise<void> {
     const headers = await getBackupAuthHeaders();
-    const res = await fetch(`/api/backup/${encodeURIComponent(backupId)}`, {
-      method: 'DELETE',
-      headers,
-      credentials: 'include',
-    });
-    const data = await res.json();
+    const res = await fetchWithTimeout(
+      `/api/backup/${encodeURIComponent(backupId)}`,
+      {
+        method: 'DELETE',
+        headers,
+        credentials: 'include',
+      },
+      20_000
+    );
+    const data = await parseApiJson(res, `/api/backup/${backupId}`);
     if (!res.ok || !data.success) {
       throw new Error(data.error || `Failed to delete backup (HTTP ${res.status})`);
     }
@@ -420,14 +647,18 @@ export class BackupService {
     const headers = await getBackupAuthHeaders();
     delete headers['Content-Type'];
 
-    const res = await fetch(`/api/backup/${encodeURIComponent(backupId)}/download`, {
-      method: 'GET',
-      headers,
-      credentials: 'include',
-    });
+    const res = await fetchWithTimeout(
+      `/api/backup/${encodeURIComponent(backupId)}/download`,
+      {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+      },
+      30_000
+    );
 
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
+      const errBody = await parseApiJson(res, `/api/backup/${backupId}/download`).catch(() => ({}));
       throw new Error(errBody.error || `Failed to download archive (HTTP ${res.status})`);
     }
 
@@ -452,17 +683,21 @@ export class BackupService {
     preferredTimeIST?: string;
   }): Promise<ServerBackupStatusSummary | null> {
     const headers = await getBackupAuthHeaders();
-    const res = await fetch('/api/backup/schedule', {
-      method: 'PUT',
-      headers,
-      credentials: 'include',
-      body: JSON.stringify(settings),
-    });
-    const data = await res.json();
+    const res = await fetchWithTimeout(
+      '/api/backup/schedule',
+      {
+        method: 'PUT',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify(settings),
+      },
+      20_000
+    );
+    const data = await parseApiJson(res, '/api/backup/schedule');
     if (!res.ok || !data.success) {
       throw new Error(data.error || `Failed to update backup schedule (HTTP ${res.status})`);
     }
-    return data.summary || null;
+    return isValidStatusSummary(data.summary) ? data.summary : null;
   }
 
   /**
@@ -484,16 +719,22 @@ export class BackupService {
       const payload = ledgerSnapshot || collectClientLedgerSnapshot(uid);
       if (!payload) return false;
 
-      const res = await fetch('/api/backup/sync-snapshot', {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({
-          ledgerSnapshot: payload,
-          scheduleSettings,
-        }),
-      });
-      return res.ok;
+      const res = await fetchWithTimeout(
+        '/api/backup/sync-snapshot',
+        {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify({
+            ledgerSnapshot: payload,
+            scheduleSettings,
+          }),
+        },
+        15_000
+      );
+      if (!res.ok) return false;
+      const data = await parseApiJson(res, '/api/backup/sync-snapshot');
+      return Boolean(data?.success && data?.synced);
     } catch {
       return false;
     }
@@ -514,23 +755,23 @@ export class BackupService {
     backupSettings?: BackupSettings,
     serverSummary?: ServerBackupStatusSummary | null
   ): BackupStats {
-    if (serverSummary) {
+    if (serverSummary && isValidStatusSummary(serverSummary)) {
       return {
-        totalBackups: serverSummary.totalBackups,
-        totalStorageBytes: serverSummary.totalStorageBytes,
-        averageSizeBytes: serverSummary.averageSizeBytes,
-        latestBackupDate: serverSummary.lastBackupTime,
-        nextBackupDate: serverSummary.nextBackup,
-        lastBackupIST: serverSummary.lastBackupIST,
-        nextBackupIST: serverSummary.nextBackupIST,
+        totalBackups: Number(serverSummary.totalBackups) || 0,
+        totalStorageBytes: Number(serverSummary.totalStorageBytes) || 0,
+        averageSizeBytes: Number(serverSummary.averageSizeBytes) || 0,
+        latestBackupDate: serverSummary.lastBackupTime || null,
+        nextBackupDate: serverSummary.nextBackup || null,
+        lastBackupIST: serverSummary.lastBackupIST || null,
+        nextBackupIST: serverSummary.nextBackupIST || null,
         status: serverSummary.healthStatus,
-        health: serverSummary.healthLabel,
-        isOverdue: serverSummary.isOverdue,
-        successCount7d: serverSummary.successCount7d,
-        autoSuccessCount7d: serverSummary.autoSuccessCount7d,
-        failureCount7d: serverSummary.failureCount7d,
-        checksumVerified: serverSummary.checksumVerified,
-        lastError: serverSummary.lastError,
+        health: serverSummary.healthLabel || 'Ready • Scheduled (24h IST)',
+        isOverdue: Boolean(serverSummary.isOverdue),
+        successCount7d: Number(serverSummary.successCount7d) || 0,
+        autoSuccessCount7d: Number(serverSummary.autoSuccessCount7d) || 0,
+        failureCount7d: Number(serverSummary.failureCount7d) || 0,
+        checksumVerified: Boolean(serverSummary.checksumVerified),
+        lastError: serverSummary.lastError || null,
       };
     }
 

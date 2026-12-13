@@ -1,22 +1,32 @@
 import { jsPDF } from 'jspdf';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { translateFinding } from './security-report-translator';
 import { formatUserDateTime, formatDuration, getUserTimeZone } from '../lib/date-time';
 
-const REPORTS_DIR = path.join(process.cwd(), 'security-reports');
-if (!fs.existsSync(REPORTS_DIR)) {
-  fs.mkdirSync(REPORTS_DIR, { recursive: true });
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const REPORTS_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'smartledger_security_reports')
+  : path.join(process.cwd(), 'security-reports');
+
+function ensureDirSafe(dirPath: string): void {
+  try {
+    if (!fs.existsSync(dirPath)) {
+      fs.mkdirSync(dirPath, { recursive: true });
+    }
+  } catch (err) {
+    console.warn('[SecurityReportGenerator] Could not create reports directory:', err);
+  }
 }
 
 export function generateScanPdf(scanRecord: any, findings: any[] = []): string {
   try {
+    ensureDirSafe(REPORTS_DIR);
     const userId = scanRecord.userId || 'guest';
     const scanId = scanRecord.id || `scan_${Date.now()}`;
     const userDir = path.join(REPORTS_DIR, userId);
-    if (!fs.existsSync(userDir)) {
-      fs.mkdirSync(userDir, { recursive: true });
-    }
+    ensureDirSafe(userDir);
 
     const filePath = path.join(userDir, `${scanId}.pdf`);
 

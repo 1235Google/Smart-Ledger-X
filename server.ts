@@ -8,6 +8,7 @@ import http from "http";
 import { generateAndSendReport } from "./src/server/report-generator";
 import { callGroqWithRetry, listAvailableModels, executeAurexAI } from "./src/server/groq-service";
 import {
+  IS_SERVERLESS,
   executeBackupPipeline,
   startAsyncBackupJob,
   getBackupJobProgress,
@@ -20,7 +21,8 @@ import {
   verifyBackupChecksumStorage,
   updateUserBackupSchedule,
   syncUserSnapshotCache,
-  checkAndRunScheduledBackups
+  checkAndRunScheduledBackups,
+  getCloudStorageDiagnostics
 } from "./src/server/backup-service";
 import { 
   hashPassword, 
@@ -2461,11 +2463,25 @@ app.get("/api/admin/check", async (req, res) => {
     return null;
   };
 
+  app.get('/api/backup/diagnostics', async (req, res) => {
+    try {
+      const authCtx = await authenticateBackupRequest(req, res);
+      if (!authCtx) return;
+      return res.json({
+        success: true,
+        userId: authCtx.uid,
+        diagnostics: getCloudStorageDiagnostics(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || 'Failed to read backup diagnostics' });
+    }
+  });
+
   app.get('/api/backup/status', async (req, res) => {
     try {
       const authCtx = await authenticateBackupRequest(req, res);
       if (!authCtx) return;
-      const summary = await getBackupStatusSummary(authCtx.uid);
+      const summary = await getBackupStatusSummary(authCtx.uid, authCtx.firebaseIdToken);
       return res.json(summary);
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Failed to load backup status' });
@@ -2476,7 +2492,7 @@ app.get("/api/admin/check", async (req, res) => {
     try {
       const authCtx = await authenticateBackupRequest(req, res);
       if (!authCtx) return;
-      const summary = await getBackupStatusSummary(authCtx.uid);
+      const summary = await getBackupStatusSummary(authCtx.uid, authCtx.firebaseIdToken);
       const latest = summary.lastBackup;
       return res.json({
         success: true,
@@ -2506,7 +2522,7 @@ app.get("/api/admin/check", async (req, res) => {
       const days = parseInt(String(req.query.days || '0'), 10) || 0;
 
       if (days > 0) {
-        const summary = await getBackupStatusSummary(authCtx.uid);
+        const summary = await getBackupStatusSummary(authCtx.uid, authCtx.firebaseIdToken);
         return res.json({
           success: true,
           days,
@@ -2515,7 +2531,8 @@ app.get("/api/admin/check", async (req, res) => {
         });
       }
 
-      const records = getBackupHistory(authCtx.uid, limit).map(formatRecordForClient);
+      const rawRecords = await getBackupHistory(authCtx.uid, limit, authCtx.firebaseIdToken);
+      const records = rawRecords.map(formatRecordForClient);
       return res.json({
         success: true,
         total: records.length,
@@ -2541,9 +2558,13 @@ app.get("/api/admin/check", async (req, res) => {
           ? req.body.ledgerSnapshot
           : undefined;
 
-      console.log(`[BackupAPI] ${trigger} backup requested for user ${authCtx.uid} (async=${asyncMode}, forceFull=${forceFull})`);
+      console.log(
+        `[BackupAPI] ${trigger} backup requested for user ${authCtx.uid} (async=${asyncMode}, serverless=${IS_SERVERLESS}, forceFull=${forceFull})`
+      );
 
-      if (asyncMode) {
+      // Persistent Express servers support real async background job polling (HTTP 202 + /api/backup/job/:jobId).
+      // Serverless runtimes (Vercel/Lambda) freeze background tasks immediately on response, so they MUST await completion.
+      if (asyncMode && !IS_SERVERLESS) {
         const job = startAsyncBackupJob(authCtx.uid, trigger, {
           firebaseIdToken: authCtx.firebaseIdToken,
           ledgerSnapshot,
@@ -2554,6 +2575,7 @@ app.get("/api/admin/check", async (req, res) => {
             success: false,
             alreadyRunning: true,
             jobId: job.jobId,
+            job: job.job || null,
             error: 'A backup operation is already in progress for your account.',
           });
         }
@@ -2561,6 +2583,8 @@ app.get("/api/admin/check", async (req, res) => {
           success: true,
           jobId: job.jobId,
           status: 'in_progress',
+          completed: false,
+          job: job.job || null,
         });
       }
 
@@ -2574,12 +2598,18 @@ app.get("/api/admin/check", async (req, res) => {
         return res.status(409).json({
           success: false,
           alreadyRunning: true,
-          jobId: result.activeJobId,
+          jobId: result.activeJobId || result.jobId,
           error: result.error,
         });
       }
 
       const formattedBackup = result.backup ? formatRecordForClient(result.backup) : null;
+      const formattedJob = result.job
+        ? {
+            ...result.job,
+            backup: formattedBackup,
+          }
+        : null;
 
       if (result.success && result.backup) {
         await triggerAlert({
@@ -2593,7 +2623,7 @@ app.get("/api/admin/check", async (req, res) => {
         await triggerAlert({
           type: 'Backup Failed',
           title: 'Cloud Backup Failed',
-          description: `Backup failed for user ${authCtx.uid}: ${result.error || 'Unknown error'}`,
+          description: `Backup failed for user ${authCtx.uid} at stage "${result.errorStage || 'unknown'}": ${result.error || 'Unknown error'}`,
           severity: 'Critical',
           userId: authCtx.uid,
         }).catch(() => {});
@@ -2601,11 +2631,21 @@ app.get("/api/admin/check", async (req, res) => {
 
       return res.status(result.success ? 200 : 500).json({
         success: result.success,
+        jobId: result.jobId,
+        status: result.success ? 'completed' : 'failed',
+        completed: true,
+        job: formattedJob,
         backup: formattedBackup,
         error: result.error || null,
+        errorStage: result.errorStage || null,
       });
     } catch (err: any) {
-      return res.status(500).json({ success: false, error: err.message || 'Backup run failed' });
+      return res.status(500).json({
+        success: false,
+        status: 'failed',
+        completed: true,
+        error: err.message || 'Backup run failed',
+      });
     }
   });
 
@@ -2614,7 +2654,7 @@ app.get("/api/admin/check", async (req, res) => {
       const authCtx = await authenticateBackupRequest(req, res);
       if (!authCtx) return;
 
-      const job = getBackupJobProgress(req.params.jobId, authCtx.uid);
+      const job = await getBackupJobProgress(req.params.jobId, authCtx.uid, authCtx.firebaseIdToken);
       if (!job) {
         return res.status(404).json({ success: false, error: 'Backup job not found or expired.' });
       }
@@ -2636,14 +2676,18 @@ app.get("/api/admin/check", async (req, res) => {
       const authCtx = await authenticateBackupRequest(req, res);
       if (!authCtx) return;
 
-      const schedule = updateUserBackupSchedule(authCtx.uid, {
-        autoBackupEnabled: req.body?.autoBackupEnabled,
-        frequency: req.body?.frequency,
-        retention: req.body?.retention,
-        preferredTimeIST: req.body?.preferredTimeIST,
-      });
+      const schedule = updateUserBackupSchedule(
+        authCtx.uid,
+        {
+          autoBackupEnabled: req.body?.autoBackupEnabled,
+          frequency: req.body?.frequency,
+          retention: req.body?.retention,
+          preferredTimeIST: req.body?.preferredTimeIST,
+        },
+        authCtx.firebaseIdToken
+      );
 
-      const summary = await getBackupStatusSummary(authCtx.uid);
+      const summary = await getBackupStatusSummary(authCtx.uid, authCtx.firebaseIdToken);
       return res.json({ success: true, schedule, summary });
     } catch (err: any) {
       return res.status(400).json({ success: false, error: err.message || 'Failed to update backup schedule' });
@@ -2659,7 +2703,12 @@ app.get("/api/admin/check", async (req, res) => {
         return res.status(400).json({ success: false, error: 'ledgerSnapshot object is required.' });
       }
 
-      const synced = syncUserSnapshotCache(authCtx.uid, req.body.ledgerSnapshot, req.body?.scheduleSettings);
+      const synced = syncUserSnapshotCache(
+        authCtx.uid,
+        req.body.ledgerSnapshot,
+        req.body?.scheduleSettings,
+        authCtx.firebaseIdToken
+      );
       return res.json({ success: true, ...synced });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message || 'Snapshot sync failed' });
@@ -2918,19 +2967,32 @@ app.get("/api/admin/check", async (req, res) => {
       }
 
       if (!authorized) {
-        return res.status(401).json({ success: false, error: 'Unauthorized cron execution request' });
+        return res.status(401).json({
+          success: false,
+          error: cronSecret
+            ? 'Unauthorized cron execution request: invalid Bearer CRON_SECRET.'
+            : 'Unauthorized cron execution request. Configure CRON_SECRET or authenticate as an administrator.',
+        });
       }
 
       console.log('[AutoBackup] Trigger received for server-side 24h IST cron backup execution');
       const forceUserId = typeof req.query?.forceUserId === 'string' ? req.query.forceUserId : undefined;
       const report = await checkAndRunScheduledBackups(forceUserId);
+      const diagnostics = getCloudStorageDiagnostics();
       return res.json({
-        success: true,
+        success: report.failed === 0,
         executed: report.executed,
         succeeded: report.succeeded,
         failed: report.failed,
+        skippedNoData: report.skippedNoData,
         results: report.results,
-        message: `Cron check finished: ${report.succeeded}/${report.executed} scheduled backups succeeded.`,
+        storageDiagnostics: diagnostics,
+        message:
+          report.executed > 0
+            ? `Cron check finished: ${report.succeeded}/${report.executed} scheduled backups succeeded.`
+            : report.skippedNoData > 0
+            ? `Cron check finished: ${report.skippedNoData} user(s) skipped because server-side cloud credentials (FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY) or synced snapshots are missing.`
+            : 'Cron check finished: No user backups were due at this time.',
         timestamp: new Date().toISOString(),
       });
     } catch (err: any) {

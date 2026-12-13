@@ -1,5 +1,11 @@
 {
   "outputDirectory": "dist",
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60,
+      "includeFiles": "{api/_server.cjs,firebase-applet-config.json}"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",
@@ -13,7 +19,7 @@
   "crons": [
     {
       "path": "/api/cron/backup",
-      "schedule": "12 13 * * *"
+      "schedule": "30 20 * * *"
     }
   ],
   "headers": [

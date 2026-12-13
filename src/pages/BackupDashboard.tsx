@@ -14,7 +14,7 @@ import BackupSettingsModal from '../components/backup/BackupSettingsModal';
 import { BackupMetadata } from '../types';
 import { BackupService } from '../lib/backupService';
 import { useStore } from '../context/StoreContext';
-import { Server, Clock, CheckCircle2, AlertTriangle, Shield } from 'lucide-react';
+import { Server, Clock, CheckCircle2, AlertTriangle, Shield, RefreshCw } from 'lucide-react';
 
 export default function BackupDashboard() {
   const { backupSettings } = useStore();
@@ -132,7 +132,11 @@ export default function BackupDashboard() {
           {errorInfo && (
             <BackupErrorBanner
               error={errorInfo}
-              onRetry={handleRunBackup}
+              onRetry={
+                errorInfo.code === 'SESSION_EXPIRED' || errorInfo.code === 'AUTH_CANCELLED'
+                  ? handleGoogleSignIn
+                  : handleRunBackup
+              }
               onDismiss={clearError}
             />
           )}
@@ -150,17 +154,28 @@ export default function BackupDashboard() {
 
         {/* Failure Handling & Alert Banner */}
         {isMostRecentFailed && (
-          <div className="p-4 bg-rose-500/10 border border-rose-500/30 rounded-2xl flex items-start gap-3 text-rose-200 text-xs">
-            <AlertTriangle size={18} className="text-rose-400 flex-shrink-0 mt-0.5" />
-            <div className="space-y-0.5">
-              <h4 className="font-bold text-rose-300">Cloud Backup Failure Alert</h4>
-              <p className="text-rose-200/90 font-mono">
-                Last backup failed: {stats.lastError || mostRecentBackup?.errorMessage || 'Cloud backup pipeline encountered an error during execution'}
-              </p>
-              <p className="text-[11px] text-rose-300/70 pt-0.5">
-                Timestamp: {mostRecentBackup?.date || ''} {mostRecentBackup?.time || ''} • The server-side scheduler will retry automatically, or click &quot;Run Backup Now&quot; above.
-              </p>
+          <div className="p-4 bg-rose-500/10 border border-rose-500/30 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-200 text-xs">
+            <div className="flex items-start gap-3">
+              <AlertTriangle size={18} className="text-rose-400 flex-shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <h4 className="font-bold text-rose-300">Cloud Backup Failure Alert</h4>
+                <p className="text-rose-200/90 font-mono">
+                  Last backup failed: {stats.lastError || mostRecentBackup?.errorMessage || 'Cloud backup pipeline encountered an error during execution'}
+                </p>
+                <p className="text-[11px] text-rose-300/70 pt-0.5">
+                  Timestamp: {mostRecentBackup?.date || ''} {mostRecentBackup?.time || ''} • The server-side scheduler will retry automatically, or click Retry Backup.
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={handleRunBackup}
+              disabled={isCreating}
+              className="flex items-center justify-center gap-1.5 px-3.5 py-2 bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-rose-100 text-xs font-semibold rounded-xl border border-rose-500/30 transition-all flex-shrink-0"
+            >
+              <RefreshCw size={13} className={isCreating ? 'animate-spin' : ''} />
+              <span>Retry Backup</span>
+            </button>
           </div>
         )}
 

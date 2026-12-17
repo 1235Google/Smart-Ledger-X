@@ -17,6 +17,7 @@ import EnterpriseCard from '../components/ui/EnterpriseCard';
 import CountUp from '../components/ui/CountUp';
 import DataStateGuard from '../components/ui/DataStateGuard';
 import SmartFinancialProfileCard from '../components/home/SmartFinancialProfileCard';
+import { getLocalTodayString, isActivePendingTransaction } from '../lib/financeMath';
 
 // Lazy Loaded Interactive Modules
 const AIAssistantSection = lazy(() => import('../components/home/AIAssistantSection'));
@@ -79,12 +80,11 @@ export default function Dashboard() {
     totalReceivedAmount, avgInflow, highInflowAnomalies, duplicateInvoices,
     today
   } = React.useMemo(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getLocalTodayString(generalSettings?.timezone);
     const recentTx = transactions.slice(0, 8);
     const rCount = transactions.filter(t => t.type === 'received').length;
-    const pCount = transactions.filter(t => t.type === 'pending' && (t.status === 'pending' || t.status === 'overdue' || (t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'closed'))).length;
-    
-    const pTxs = transactions.filter((t): t is PendingMoney => t.type === 'pending' && (t.status === 'pending' || t.status === 'overdue' || (t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'closed')));
+    const pTxs = transactions.filter((t): t is PendingMoney => isActivePendingTransaction(t));
+    const pCount = pTxs.length;
     const oPending = pTxs.filter(t => t.dueDate < todayStr || t.status === 'overdue');
     const uPending = pTxs.filter(t => t.dueDate >= todayStr && t.status !== 'overdue');
 

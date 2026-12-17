@@ -1,39 +1,83 @@
-import { 
-  doc, 
-  setDoc, 
-  collection, 
-  onSnapshot, 
-  writeBatch, 
+import {
+  doc,
+  setDoc,
+  getDoc,
+  deleteDoc,
+  collection,
+  onSnapshot,
+  writeBatch,
   getDocs,
-  Unsubscribe
+  Unsubscribe,
 } from 'firebase/firestore';
-import { db, auth, OperationType, handleFirestoreError, waitForAuthReady, getValidIdToken, subscribeToTokenRefresh } from './firebase';
-import { AppState, Transaction, UserProfile } from '../types';
+import {
+  db,
+  auth,
+  OperationType,
+  handleFirestoreError,
+  waitForAuthReady,
+  getValidIdToken,
+  subscribeToTokenRefresh,
+} from './firebase';
+import {
+  AppState,
+  Transaction,
+  UserProfile,
+  GullakEntry,
+  SavingsGoal,
+  Customer,
+  Investment,
+  GeneratedReport,
+  AutomationRule,
+  FinanceHabit,
+  ReminderHistoryLog,
+} from '../types';
 import { User } from 'firebase/auth';
-import { 
-  batchUpsertTransactionsToSupabase, 
+import {
+  batchUpsertTransactionsToSupabase,
   upsertTransactionToSupabase,
-  syncFullAppStateToSupabase, 
-  fetchTransactionsFromSupabase,
-  upsertUserProfileToSupabase 
+  syncFullAppStateToSupabase,
+  upsertUserProfileToSupabase,
 } from './supabaseDb';
 import { isSupabaseConfigured } from './supabase';
 import { getDeviceSession } from './deviceAuthSession';
+import { fnv1aHash, stableStringify } from './financeMath';
+import {
+  PersistentOutboxItem,
+  SyncCollectionKey,
+  getOutboxItems,
+  putOutboxItem,
+  putOutboxBatch,
+  removeOutboxItems,
+  clearUserOutbox,
+  recordPersistentTombstoneSync,
+  getPersistentTombstonesSync,
+} from './persistentOutbox';
 
-export type SyncStatus = 
+export type SyncStatus =
   | 'synced'
   | 'syncing'
+  | 'pending'
   | 'offline'
   | 'auth_error'
   | 'permission_error'
   | 'network_error';
 
 type SyncListener = (status: SyncStatus) => void;
+type PendingCountListener = (count: number) => void;
+
 const syncListeners = new Set<SyncListener>();
-let currentSyncStatus: SyncStatus = typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced';
+const pendingCountListeners = new Set<PendingCountListener>();
+
+let currentSyncStatus: SyncStatus =
+  typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced';
+let currentPendingCount = 0;
 
 export function getSyncStatus(): SyncStatus {
   return currentSyncStatus;
+}
+
+export function getPendingOutboxCount(): number {
+  return currentPendingCount;
 }
 
 export function subscribeToSyncStatus(listener: SyncListener) {
@@ -44,27 +88,237 @@ export function subscribeToSyncStatus(listener: SyncListener) {
   };
 }
 
-export function setSyncStatus(status: SyncStatus) {
-  // Never surface 'auth_error' if the user still has an active Firebase user or trusted device session
-  // while a silent token refresh can recover it
-  if (status === 'auth_error' && typeof window !== 'undefined') {
-    const hasSession = Boolean(auth.currentUser || getDeviceSession());
-    if (hasSession && !navigator.onLine) {
-      status = 'offline';
-    }
-  }
+export function subscribeToPendingCount(listener: PendingCountListener) {
+  pendingCountListeners.add(listener);
+  listener(currentPendingCount);
+  return () => {
+    pendingCountListeners.delete(listener);
+  };
+}
 
-  if (currentSyncStatus !== status) {
-    currentSyncStatus = status;
-    console.log(`[Firebase Sync Status] -> ${status}`);
-    syncListeners.forEach((l) => {
-      try { l(status); } catch (e) { console.error(e); }
+function setPendingOutboxCount(count: number) {
+  const normalized = Math.max(0, Math.floor(count));
+  if (currentPendingCount !== normalized) {
+    currentPendingCount = normalized;
+    pendingCountListeners.forEach((l) => {
+      try {
+        l(normalized);
+      } catch {}
     });
   }
 }
 
+export function setSyncStatus(status: SyncStatus) {
+  if (typeof window !== 'undefined' && !navigator.onLine && status !== 'offline') {
+    status = 'offline';
+  }
+
+  if (currentSyncStatus !== status) {
+    currentSyncStatus = status;
+    syncListeners.forEach((l) => {
+      try {
+        l(status);
+      } catch (e) {
+        console.error(e);
+      }
+    });
+  }
+}
+
+// ============================================================================
+// CROSS-TAB SYNCHRONIZATION CHANNEL (BroadcastChannel + storage fallback)
+// ============================================================================
+const CROSS_TAB_CHANNEL_NAME = 'smartledger_cross_tab_sync_v1';
+const TAB_INSTANCE_ID =
+  typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `tab_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+
+export interface CrossTabSyncMessage {
+  senderTabId: string;
+  userId: string;
+  timestamp: number;
+  kind: 'state_updated' | 'record_deleted' | 'data_reset';
+  state?: AppState;
+  collection?: SyncCollectionKey;
+  recordId?: string;
+}
+
+type CrossTabListener = (msg: CrossTabSyncMessage) => void;
+const crossTabListeners = new Set<CrossTabListener>();
+let broadcastChannel: BroadcastChannel | null = null;
+
+if (typeof window !== 'undefined') {
+  try {
+    if ('BroadcastChannel' in window) {
+      broadcastChannel = new BroadcastChannel(CROSS_TAB_CHANNEL_NAME);
+      broadcastChannel.onmessage = (event: MessageEvent<CrossTabSyncMessage>) => {
+        const msg = event.data;
+        if (!msg || msg.senderTabId === TAB_INSTANCE_ID) return;
+        crossTabListeners.forEach((cb) => {
+          try {
+            cb(msg);
+          } catch (e) {
+            console.error('[CrossTabSync] Listener error:', e);
+          }
+        });
+      };
+    }
+  } catch (e) {
+    console.warn('[CrossTabSync] BroadcastChannel unavailable, falling back to storage events.');
+  }
+
+  window.addEventListener('storage', (event: StorageEvent) => {
+    if (event.key === CROSS_TAB_CHANNEL_NAME && event.newValue) {
+      try {
+        const msg = JSON.parse(event.newValue) as CrossTabSyncMessage;
+        if (!msg || msg.senderTabId === TAB_INSTANCE_ID) return;
+        crossTabListeners.forEach((cb) => {
+          try {
+            cb(msg);
+          } catch {}
+        });
+      } catch {}
+    }
+  });
+}
+
+export function subscribeToCrossTabSync(listener: CrossTabListener): () => void {
+  crossTabListeners.add(listener);
+  return () => {
+    crossTabListeners.delete(listener);
+  };
+}
+
+export function broadcastCrossTabSync(
+  userId: string,
+  kind: CrossTabSyncMessage['kind'],
+  extra?: Partial<Omit<CrossTabSyncMessage, 'senderTabId' | 'userId' | 'timestamp' | 'kind'>>
+): void {
+  if (typeof window === 'undefined' || !userId) return;
+  const payload: CrossTabSyncMessage = {
+    senderTabId: TAB_INSTANCE_ID,
+    userId,
+    timestamp: Date.now(),
+    kind,
+    ...extra,
+  };
+  try {
+    if (broadcastChannel) {
+      broadcastChannel.postMessage(payload);
+    }
+  } catch {}
+  try {
+    localStorage.setItem(CROSS_TAB_CHANNEL_NAME, JSON.stringify(payload));
+  } catch {}
+}
+
+// ============================================================================
+// SUBCOLLECTION ENTITY REGISTRY
+// ============================================================================
+
+const ENTITY_COLLECTIONS: Exclude<SyncCollectionKey, 'transactions' | 'appState'>[] = [
+  'gullakEntries',
+  'savingsGoals',
+  'customers',
+  'investments',
+  'generatedReports',
+  'automationRules',
+  'financeHabits',
+  'reminderHistory',
+];
+
+export type SubcollectionSnapshots = {
+  [K in Exclude<SyncCollectionKey, 'transactions' | 'appState'>]: any[];
+};
+
+function createEmptySubcollectionSnapshots(): SubcollectionSnapshots {
+  return {
+    gullakEntries: [],
+    savingsGoals: [],
+    customers: [],
+    investments: [],
+    generatedReports: [],
+    automationRules: [],
+    financeHabits: [],
+    reminderHistory: [],
+  };
+}
+
 /**
- * Forces a silent token refresh and flushes pending sync operations.
+ * Resolves conflict between two versions of the same record deterministically.
+ * Priority: higher monotonic version -> newer updatedAt -> newer createdAt -> incoming.
+ */
+function pickNewerRecord<T extends Record<string, any>>(existing: T, incoming: T): T {
+  const existingVer = Number(existing?.version) || 0;
+  const incomingVer = Number(incoming?.version) || 0;
+  if (incomingVer !== existingVer) {
+    return incomingVer > existingVer ? incoming : existing;
+  }
+
+  const existingTs = new Date(
+    existing?.deletedAt || existing?.updatedAt || existing?.createdAt || 0
+  ).getTime();
+  const incomingTs = new Date(
+    incoming?.deletedAt || incoming?.updatedAt || incoming?.createdAt || 0
+  ).getTime();
+
+  if (Number.isFinite(incomingTs) && Number.isFinite(existingTs) && incomingTs !== existingTs) {
+    return incomingTs > existingTs ? incoming : existing;
+  }
+
+  return incoming;
+}
+
+/**
+ * Merges legacy array items (e.g. from app/state), remote subcollection docs, and pending local/outbox records
+ * while honoring persistent deletion tombstones so deleted records NEVER reappear after refresh.
+ */
+function mergeCollectionRecords<T extends { id: string }>(
+  userId: string | undefined | null,
+  collectionName: SyncCollectionKey,
+  remoteSubcollectionDocs: T[],
+  legacyStateItems: T[] = [],
+  localFallbackItems: T[] = [],
+  outboxItems: PersistentOutboxItem[] = []
+): T[] {
+  const tombstones = userId ? getPersistentTombstonesSync(userId) : new Map();
+  const merged = new Map<string, T>();
+
+  const applyRecord = (item: any) => {
+    if (!item || !item.id) return;
+    if (collectionName === 'transactions' && permanentlyDeletedTxIds.has(item.id)) return;
+    if (tombstones.has(`${collectionName}:${item.id}`)) return;
+    const prev = merged.get(item.id);
+    merged.set(item.id, prev ? pickNewerRecord(prev, item) : item);
+  };
+
+  for (const item of legacyStateItems || []) applyRecord(item);
+  for (const item of remoteSubcollectionDocs || []) applyRecord(item);
+  for (const item of localFallbackItems || []) {
+    if (!item?.id) continue;
+    // Only keep local-only items if they are recently created/modified or in outbox
+    const updatedIso = (item as any).updatedAt || (item as any).createdAt;
+    const ageMs = updatedIso ? Date.now() - new Date(updatedIso).getTime() : Infinity;
+    if (merged.has(item.id) || ageMs <= IN_FLIGHT_RETENTION_MS) {
+      applyRecord(item);
+    }
+  }
+
+  for (const op of outboxItems) {
+    if (op.collection !== collectionName) continue;
+    if (op.action === 'delete') {
+      merged.delete(op.recordId);
+    } else if (op.action === 'upsert' && op.payload) {
+      applyRecord(op.payload);
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
+/**
+ * Forces a silent token refresh and flushes all persistent pending sync operations.
  */
 export async function recoverAuthAndSync(): Promise<boolean> {
   if (typeof window !== 'undefined' && !navigator.onLine) {
@@ -77,20 +331,21 @@ export async function recoverAuthAndSync(): Promise<boolean> {
     if (user) {
       const token = await getValidIdToken(true);
       if (token) {
-        setSyncStatus('synced');
+        await queueManager.flushPersistentOutbox(user.uid);
         queueManager.triggerFlush();
+        setSyncStatus('synced');
         return true;
       }
     }
     if (getDeviceSession()) {
-      setSyncStatus('synced');
-      return true;
+      setSyncStatus('pending');
+      return false;
     }
     setSyncStatus('auth_error');
     return false;
   } catch (err) {
     console.warn('[Firebase Sync] recoverAuthAndSync warning:', err);
-    setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+    setSyncStatus(navigator.onLine ? 'network_error' : 'offline');
     return false;
   }
 }
@@ -98,11 +353,15 @@ export async function recoverAuthAndSync(): Promise<boolean> {
 // Window online/offline & token refresh event handlers
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {
-    console.log('[Firebase Sync] Network online detected. Refreshing token & triggering queue flush.');
+    console.log('[Firebase Sync] Network online detected. Refreshing token & flushing persistent outbox.');
     setSyncStatus('syncing');
     getValidIdToken(true)
       .catch(() => {})
-      .finally(() => {
+      .finally(async () => {
+        const uid = auth.currentUser?.uid;
+        if (uid) {
+          await queueManager.flushPersistentOutbox(uid);
+        }
         queueManager.triggerFlush();
       });
   });
@@ -112,17 +371,19 @@ if (typeof window !== 'undefined') {
     setSyncStatus('offline');
   });
 
-  // Automatically clear any transient error status whenever a token refresh succeeds
   subscribeToTokenRefresh((token, user) => {
     if (token && user) {
       if (
         currentSyncStatus === 'auth_error' ||
         currentSyncStatus === 'permission_error' ||
-        currentSyncStatus === 'network_error'
+        currentSyncStatus === 'network_error' ||
+        currentSyncStatus === 'pending'
       ) {
-        console.log('[Firebase Sync] Token refreshed — auto-clearing error state and flushing queue.');
-        setSyncStatus(navigator.onLine ? 'synced' : 'offline');
-        queueManager.triggerFlush();
+        console.log('[Firebase Sync] Token refreshed — clearing error state and flushing persistent queue.');
+        setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
+        queueManager.flushPersistentOutbox(user.uid).finally(() => {
+          queueManager.triggerFlush();
+        });
       }
     }
   });
@@ -130,28 +391,30 @@ if (typeof window !== 'undefined') {
 
 /**
  * Deep sanitization to ensure Firestore compatibility.
- * Removes undefined fields, functions, and non-serializable objects.
  */
 export function sanitizeForFirestore<T>(data: T): T {
   if (data === undefined || data === null) return data;
-  return JSON.parse(JSON.stringify(data, (_, value) => {
-    if (value === undefined) return null;
-    return value;
-  }));
+  return JSON.parse(
+    JSON.stringify(data, (_, value) => {
+      if (value === undefined) return null;
+      return value;
+    })
+  );
 }
 
 /**
  * Synchronize user profile to `/users/{uid}/profile/info`
  */
-export async function syncUserProfile(user: User, profileData?: Partial<UserProfile>): Promise<void> {
+export async function syncUserProfile(
+  user: User,
+  profileData?: Partial<UserProfile>
+): Promise<void> {
   if (!user || !user.uid) {
-    console.warn('[Firebase Sync] syncUserProfile skipped: No authenticated user.');
     return;
   }
 
   const readyUser = auth.currentUser || (await waitForAuthReady(4000));
   if (!readyUser || readyUser.uid !== user.uid) {
-    // User is in local/remembered device session mode; skip remote Firestore profile write cleanly
     return;
   }
 
@@ -165,15 +428,13 @@ export async function syncUserProfile(user: User, profileData?: Partial<UserProf
     photoURL: profileData?.profilePhoto || user.photoURL || '',
     businessName: profileData?.businessName || '',
     mobile: profileData?.mobile || user.phoneNumber || '',
+    ...(profileData?.moneyGoal !== undefined ? { moneyGoal: profileData.moneyGoal } : {}),
     updatedAt: new Date().toISOString(),
   });
 
   try {
-    console.log('[Firestore Write] Updating user profile for:', user.uid);
     await setDoc(profileRef, payload, { merge: true });
-    console.log('[Firestore Write] User profile updated successfully.');
 
-    // Also sync to Supabase if configured
     if (isSupabaseConfigured()) {
       await upsertUserProfileToSupabase(
         {
@@ -187,7 +448,6 @@ export async function syncUserProfile(user: User, profileData?: Partial<UserProf
       );
     }
   } catch (err: any) {
-    // Silent 1x retry with forced token refresh on auth/permission error
     const code = err?.code || '';
     if (code === 'unauthenticated' || code === 'permission-denied') {
       try {
@@ -206,30 +466,16 @@ export async function syncUserProfile(user: User, profileData?: Partial<UserProf
   }
 }
 
-/**
- * Classify Firestore error into specific sync status with silent auto-recovery
- */
 function classifyAndSetError(
-  err: any, 
-  operationType: OperationType = OperationType.WRITE, 
+  err: any,
+  operationType: OperationType = OperationType.WRITE,
   path: string | null = null
 ) {
-  const currentUid = auth.currentUser?.uid || null;
-  const authStatus = auth.currentUser ? 'authenticated' : 'unauthenticated';
+  handleFirestoreError(err, operationType, path);
   const code = err?.code || 'unknown';
   const message = (err?.message || String(err)).toLowerCase();
 
-  console.error('[Firestore Error Diagnostic]', {
-    currentUserId: currentUid,
-    firestorePath: path,
-    authStatus,
-    operationType,
-    errorCode: code,
-    errorMessage: err?.message || String(err),
-    timestamp: new Date().toISOString(),
-  });
-
-  if (!navigator.onLine) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
     setSyncStatus('offline');
     return;
   }
@@ -241,32 +487,25 @@ function classifyAndSetError(
     message.includes('permission') ||
     message.includes('token')
   ) {
-    // Attempt silent token refresh recovery instead of permanently bricking status to auth_error
     if (auth.currentUser) {
       getValidIdToken(true)
         .then((token) => {
           if (token) {
-            setSyncStatus('synced');
-            queueManager.triggerFlush();
-          } else if (!getDeviceSession()) {
-            setSyncStatus('auth_error');
+            queueManager.flushPersistentOutbox(auth.currentUser!.uid).finally(() => {
+              queueManager.triggerFlush();
+            });
+          } else {
+            setSyncStatus(code === 'permission-denied' ? 'permission_error' : 'auth_error');
           }
         })
         .catch(() => {
-          if (!getDeviceSession()) {
-            setSyncStatus('auth_error');
-          }
+          setSyncStatus(code === 'permission-denied' ? 'permission_error' : 'auth_error');
         });
       return;
     }
 
-    // If running in local remembered device session, keep status synced (local-first) instead of auth_error
-    if (getDeviceSession()) {
-      setSyncStatus('synced');
-      return;
-    }
-
-    setSyncStatus('auth_error');
+    // Never falsely claim 'synced' when Firebase Auth isn't signed in!
+    setSyncStatus(currentPendingCount > 0 ? 'pending' : 'auth_error');
   } else if (code === 'unavailable' || message.includes('network') || message.includes('offline')) {
     setSyncStatus('network_error');
   } else {
@@ -274,38 +513,45 @@ function classifyAndSetError(
   }
 }
 
-/**
- * In-flight & recently committed transaction registry.
- * Prevents incoming Firestore onSnapshot events (which can fire with stale cache or before
- * a debounced batch write completes) from overwriting or erasing newly created/edited records.
- */
-const inFlightTransactionWrites = new Map<string, { tx: Transaction; timestamp: number; confirmed: boolean }>();
+// ============================================================================
+// IN-FLIGHT TRANSACTION PROTECTION & PERSISTENT DELETION TOMBSTONES
+// ============================================================================
+
+const inFlightTransactionWrites = new Map<
+  string,
+  { tx: Transaction; timestamp: number; confirmed: boolean }
+>();
 const permanentlyDeletedTxIds = new Map<string, number>();
-const IN_FLIGHT_RETENTION_MS = 45000;
+const IN_FLIGHT_RETENTION_MS = 120000; // 2 minutes local protection + persistent tombstones in storage
 
 export function registerInFlightTransaction(tx: Transaction, confirmed = false) {
   if (!tx || !tx.id) return;
   inFlightTransactionWrites.set(tx.id, {
     tx: { ...tx },
     timestamp: Date.now(),
-    confirmed
+    confirmed,
   });
 }
 
-export function registerPermanentTransactionDeletion(txId: string) {
+export function registerPermanentTransactionDeletion(txId: string, userId?: string | null) {
   if (!txId) return;
   inFlightTransactionWrites.delete(txId);
   permanentlyDeletedTxIds.set(txId, Date.now());
+  const uid = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  if (uid) {
+    recordPersistentTombstoneSync(uid, 'transactions', txId);
+  }
 }
 
-/**
- * Merges incoming remote Firestore transactions with any in-flight or recently written local transactions
- * so that newly added or edited Due Money entries never disappear due to snapshot timing races.
- */
-export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFallbackTxs?: Transaction[]): Transaction[] {
+export function mergeWithInFlightTransactions(
+  remoteTxs: Transaction[],
+  localFallbackTxs?: Transaction[],
+  userId?: string | null
+): Transaction[] {
   const now = Date.now();
+  const effectiveUid = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  const tombstones = effectiveUid ? getPersistentTombstonesSync(effectiveUid) : new Map();
 
-  // Prune expired permanent deletion tombstones
   permanentlyDeletedTxIds.forEach((ts, id) => {
     if (now - ts > IN_FLIGHT_RETENTION_MS) {
       permanentlyDeletedTxIds.delete(id);
@@ -314,16 +560,19 @@ export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFal
 
   const mergedMap = new Map<string, Transaction>();
 
-  // 1. Seed with remote transactions (excluding any permanently deleted ones)
+  const isTombstoned = (id: string) =>
+    permanentlyDeletedTxIds.has(id) || tombstones.has(`transactions:${id}`);
+
+  // 1. Seed with remote transactions (excluding tombstones)
   for (const rTx of remoteTxs || []) {
-    if (!rTx || !rTx.id) continue;
-    if (permanentlyDeletedTxIds.has(rTx.id)) continue;
-    mergedMap.set(rTx.id, rTx);
+    if (!rTx || !rTx.id || isTombstoned(rTx.id)) continue;
+    const prev = mergedMap.get(rTx.id);
+    mergedMap.set(rTx.id, prev ? pickNewerRecord(prev, rTx) : rTx);
   }
 
-  // 2. Overlay in-flight / recently committed local transactions
+  // 2. Overlay in-flight / unconfirmed local transactions
   inFlightTransactionWrites.forEach((entry, txId) => {
-    if (permanentlyDeletedTxIds.has(txId)) {
+    if (isTombstoned(txId)) {
       inFlightTransactionWrites.delete(txId);
       return;
     }
@@ -332,7 +581,6 @@ export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFal
     const ageMs = now - entry.timestamp;
 
     if (!remoteMatch) {
-      // Remote snapshot does not yet contain this newly added transaction -> keep it!
       if (ageMs <= IN_FLIGHT_RETENTION_MS || !entry.confirmed) {
         mergedMap.set(txId, entry.tx);
       } else {
@@ -341,31 +589,28 @@ export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFal
       return;
     }
 
-    // Both exist: compare updatedAt timestamps or keep in-flight version if newer
-    const localUpdated = (entry.tx as any).updatedAt || (entry.tx as any).createdAt || '';
-    const remoteUpdated = (remoteMatch as any).updatedAt || (remoteMatch as any).createdAt || '';
-
-    if (ageMs <= IN_FLIGHT_RETENTION_MS) {
-      if (!remoteUpdated || (localUpdated && localUpdated >= remoteUpdated)) {
-        mergedMap.set(txId, entry.tx);
-      }
+    if (ageMs <= IN_FLIGHT_RETENTION_MS || !entry.confirmed) {
+      mergedMap.set(txId, pickNewerRecord(remoteMatch, entry.tx));
     } else if (entry.confirmed) {
       inFlightTransactionWrites.delete(txId);
     }
   });
 
-  // 3. Also protect any unconfirmed transactions in localFallbackTxs created within the last 45s
+  // 3. Protect recently created/updated transactions in localFallbackTxs
   if (localFallbackTxs && localFallbackTxs.length > 0) {
     for (const lTx of localFallbackTxs) {
-      if (!lTx || !lTx.id || permanentlyDeletedTxIds.has(lTx.id)) continue;
-      if (!mergedMap.has(lTx.id)) {
-        const createdIso = (lTx as any).createdAt || (lTx as any).updatedAt;
+      if (!lTx || !lTx.id || isTombstoned(lTx.id)) continue;
+      const remoteMatch = mergedMap.get(lTx.id);
+      if (!remoteMatch) {
+        const createdIso = (lTx as any).updatedAt || (lTx as any).createdAt;
         if (createdIso) {
           const createdMs = new Date(createdIso).getTime();
           if (!isNaN(createdMs) && now - createdMs <= IN_FLIGHT_RETENTION_MS) {
             mergedMap.set(lTx.id, lTx);
           }
         }
+      } else {
+        mergedMap.set(lTx.id, pickNewerRecord(remoteMatch, lTx));
       }
     }
   }
@@ -385,63 +630,51 @@ export function mergeWithInFlightTransactions(remoteTxs: Transaction[], localFal
 }
 
 /**
- * Computes a complete state signature covering every transaction's mutable fields
- * so edits, status changes, penalty changes, reminder toggles, and soft deletes are never skipped.
+ * Full deterministic digest across ALL AppState fields and arrays.
+ * Fixes the prior shallow length-only hash bug so edits inside ANY module
+ * (Gullak, Goals, Customers, Investments, Reports, Settings, Profile, Transactions) are always detected.
  */
 function computeStateHash(state: AppState): string {
-  const txSignature = (state.transactions || [])
-    .map((t) => {
-      const p = t as any;
-      return [
-        t.id,
-        t.type,
-        t.amount,
-        t.personName,
-        t.deleted ? 1 : 0,
-        p.status || '',
-        p.dueDate || p.date || '',
-        p.reason || p.purpose || '',
-        p.reminderStatus || '',
-        p.reminderFrequency || '',
-        p.nextReminderDate || '',
-        p.customReminderMessage || '',
-        p.penaltyConfig?.enabled ? `${p.penaltyConfig.type}:${p.penaltyConfig.value}:${p.penaltyConfig.frequency}` : '0',
-        p.updatedAt || ''
-      ].join(':');
-    })
-    .join('|');
+  return fnv1aHash(stableStringify(state));
+}
 
-  return JSON.stringify({
-    txCount: state.transactions?.length || 0,
-    txSignature,
-    startingBalance: state.startingBalance,
-    customersCount: state.customers?.length || 0,
-    goalsCount: state.savingsGoals?.length || 0,
-    gullakCount: state.gullakEntries?.length || 0,
-    updatedAt: state.userProfile?.fullName || '',
-    reportEmail: state.reportSettings?.emailAddress || '',
-    emailSettingsEmail: state.emailSettings?.emailAddress || '',
-    reportSchedule: state.reportSettings?.schedule,
-    reportIncludePdf: state.reportSettings?.includePdf,
-    emailSettingsEnabled: state.emailSettings?.enabled,
-    faceUnlockEnabled: state.securitySettings?.faceUnlockEnabled,
-    biometricEnabled: state.securitySettings?.biometricEnabled,
-    registeredDevicesCount: state.securitySettings?.registeredDevices?.length || 0,
-    pinEnabled: state.securitySettings?.pinEnabled,
-  });
+function computeNonCollectionAppState(state: AppState): Record<string, any> {
+  const copy: any = { ...state };
+  delete copy.transactions;
+  // Cap securityLogs in app/state so document size never threatens Firestore's 1 MiB ceiling
+  if (Array.isArray(copy.securityLogs) && copy.securityLogs.length > 50) {
+    copy.securityLogs = copy.securityLogs.slice(0, 50);
+  }
+  if (Array.isArray(copy.emailHistory) && copy.emailHistory.length > 100) {
+    copy.emailHistory = copy.emailHistory.slice(0, 100);
+  }
+  // Strip oversized inline base64 receipt images from app/state mirror (full docs live in gullakEntries subcollection)
+  if (Array.isArray(copy.gullakEntries)) {
+    copy.gullakEntries = copy.gullakEntries.map((g: any) => {
+      if (g?.receiptImage && typeof g.receiptImage === 'string' && g.receiptImage.length > 8000) {
+        const { receiptImage, ...rest } = g;
+        return rest;
+      }
+      return g;
+    });
+  }
+  return copy;
 }
 
 /**
  * Persist state immediately to both primary and user-scoped localStorage keys.
  */
-export function persistStateToLocalStorage(userId: string | undefined | null, state: AppState): boolean {
+export function persistStateToLocalStorage(
+  userId: string | undefined | null,
+  state: AppState
+): boolean {
   try {
     const serialized = JSON.stringify(state);
     localStorage.setItem('smart-ledger-data', serialized);
     if (userId) {
       localStorage.setItem(
         `smart-ledger-cache-${userId}`,
-        JSON.stringify({ state, transactions: state.transactions })
+        JSON.stringify({ state, transactions: state.transactions, updatedAt: Date.now() })
       );
     }
     return true;
@@ -451,10 +684,299 @@ export function persistStateToLocalStorage(userId: string | undefined | null, st
   }
 }
 
+// ============================================================================
+// ATOMIC ENTITY & TRANSACTION DATABASE WRITES WITH OUTBOX FALLBACK
+// ============================================================================
+
+async function writeEntityOrQueueOffline(
+  userId: string | undefined | null,
+  collectionName: SyncCollectionKey,
+  record: { id: string; [key: string]: any }
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  if (!record || !record.id) {
+    return { success: false, persistedToCloud: false, error: 'Missing record ID' };
+  }
+
+  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  if (!effectiveUserId) {
+    return { success: true, persistedToCloud: false };
+  }
+
+  const nowIso = record.updatedAt || new Date().toISOString();
+  const outboxItem: PersistentOutboxItem = {
+    opId: `${effectiveUserId}:${collectionName}:${record.id}`,
+    userId: effectiveUserId,
+    collection: collectionName,
+    recordId: record.id,
+    action: 'upsert',
+    payload: sanitizeForFirestore(record),
+    updatedAt: nowIso,
+    version: Number(record.version) || 1,
+    enqueuedAt: Date.now(),
+    retryCount: 0,
+  };
+
+  await putOutboxItem(outboxItem);
+  await refreshOutboxCount(effectiveUserId);
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    setSyncStatus('offline');
+    return { success: true, persistedToCloud: false };
+  }
+
+  const readyUser = auth.currentUser || (await waitForAuthReady(2500));
+  if (!readyUser || readyUser.uid !== effectiveUserId) {
+    setSyncStatus('pending');
+    return { success: true, persistedToCloud: false };
+  }
+
+  try {
+    await getValidIdToken(false);
+    const ref = doc(db, 'users', effectiveUserId, collectionName, record.id);
+    await setDoc(ref, sanitizeForFirestore(record), { merge: true });
+    await removeOutboxItems(effectiveUserId, [outboxItem.opId]);
+    await refreshOutboxCount(effectiveUserId);
+    setSyncStatus(currentPendingCount > 0 ? 'pending' : 'synced');
+    return { success: true, persistedToCloud: true };
+  } catch (err: any) {
+    classifyAndSetError(err, OperationType.WRITE, `users/${effectiveUserId}/${collectionName}/${record.id}`);
+    return { success: false, persistedToCloud: false, error: err?.message };
+  }
+}
+
+export async function upsertEntityToDatabase(
+  userId: string | undefined | null,
+  collectionName: Exclude<SyncCollectionKey, 'transactions' | 'appState'>,
+  record: { id: string; [key: string]: any }
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  return writeEntityOrQueueOffline(userId, collectionName, record);
+}
+
+export async function deleteEntityFromDatabase(
+  userId: string | undefined | null,
+  collectionName: Exclude<SyncCollectionKey, 'transactions' | 'appState'>,
+  recordId: string
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  if (!effectiveUserId || !recordId) return { success: true, persistedToCloud: false };
+
+  recordPersistentTombstoneSync(effectiveUserId, collectionName, recordId);
+
+  const outboxItem: PersistentOutboxItem = {
+    opId: `${effectiveUserId}:${collectionName}:${recordId}`,
+    userId: effectiveUserId,
+    collection: collectionName,
+    recordId,
+    action: 'delete',
+    payload: null,
+    updatedAt: new Date().toISOString(),
+    version: Date.now(),
+    enqueuedAt: Date.now(),
+    retryCount: 0,
+  };
+  await putOutboxItem(outboxItem);
+  await refreshOutboxCount(effectiveUserId);
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    setSyncStatus('offline');
+    return { success: true, persistedToCloud: false };
+  }
+
+  const readyUser = auth.currentUser || (await waitForAuthReady(2500));
+  if (!readyUser || readyUser.uid !== effectiveUserId) {
+    setSyncStatus('pending');
+    return { success: true, persistedToCloud: false };
+  }
+
+  try {
+    await getValidIdToken(false);
+    await deleteDoc(doc(db, 'users', effectiveUserId, collectionName, recordId));
+    await removeOutboxItems(effectiveUserId, [outboxItem.opId]);
+    await refreshOutboxCount(effectiveUserId);
+    setSyncStatus(currentPendingCount > 0 ? 'pending' : 'synced');
+    return { success: true, persistedToCloud: true };
+  } catch (err: any) {
+    classifyAndSetError(err, OperationType.DELETE, `users/${effectiveUserId}/${collectionName}/${recordId}`);
+    return { success: false, persistedToCloud: false, error: err?.message };
+  }
+}
+
+export async function deleteTransactionPermanentlyFromDatabase(
+  userId: string | undefined | null,
+  txId: string
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  if (!txId) return { success: false, persistedToCloud: false, error: 'Missing transaction ID' };
+
+  registerPermanentTransactionDeletion(txId, effectiveUserId);
+  if (!effectiveUserId) return { success: true, persistedToCloud: false };
+
+  const outboxItem: PersistentOutboxItem = {
+    opId: `${effectiveUserId}:transactions:${txId}`,
+    userId: effectiveUserId,
+    collection: 'transactions',
+    recordId: txId,
+    action: 'delete',
+    payload: null,
+    updatedAt: new Date().toISOString(),
+    version: Date.now(),
+    enqueuedAt: Date.now(),
+    retryCount: 0,
+  };
+  await putOutboxItem(outboxItem);
+  await refreshOutboxCount(effectiveUserId);
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    setSyncStatus('offline');
+    return { success: true, persistedToCloud: false };
+  }
+
+  const readyUser = auth.currentUser || (await waitForAuthReady(2500));
+  if (!readyUser || readyUser.uid !== effectiveUserId) {
+    setSyncStatus('pending');
+    return { success: true, persistedToCloud: false };
+  }
+
+  try {
+    await getValidIdToken(false);
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', effectiveUserId, 'transactions', txId));
+    batch.delete(doc(db, 'users', effectiveUserId, 'ledger', txId));
+    await batch.commit();
+    await removeOutboxItems(effectiveUserId, [outboxItem.opId]);
+    await refreshOutboxCount(effectiveUserId);
+    setSyncStatus(currentPendingCount > 0 ? 'pending' : 'synced');
+    return { success: true, persistedToCloud: true };
+  } catch (err: any) {
+    classifyAndSetError(err, OperationType.DELETE, `users/${effectiveUserId}/transactions/${txId}`);
+    return { success: false, persistedToCloud: false, error: err?.message };
+  }
+}
+
 /**
- * Direct, immediate, database-confirmed write for a single transaction (e.g., Due Money / Pending entry).
- * Writes immediately to localStorage, commits directly to Firestore (transactions + ledger collections),
- * and synchronizes with Supabase if configured.
+ * Atomic batch write for paired transaction operations (e.g. settling a Pending payment
+ * AND creating the corresponding Received transaction in a single atomic commit).
+ */
+export async function saveTransactionsBatchToDatabase(
+  userId: string | undefined | null,
+  txs: Transaction[],
+  fullState?: AppState
+): Promise<{ success: boolean; persistedToCloud: boolean; error?: string }> {
+  const validTxs = (txs || []).filter((t) => t && t.id);
+  if (validTxs.length === 0) {
+    return { success: false, persistedToCloud: false, error: 'No valid transactions supplied.' };
+  }
+
+  for (const tx of validTxs) {
+    registerInFlightTransaction(tx, false);
+  }
+  if (fullState) {
+    persistStateToLocalStorage(userId, fullState);
+  }
+
+  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
+  if (!effectiveUserId) {
+    return { success: true, persistedToCloud: false };
+  }
+
+  const outboxItems: PersistentOutboxItem[] = validTxs.map((tx) => ({
+    opId: `${effectiveUserId}:transactions:${tx.id}`,
+    userId: effectiveUserId,
+    collection: 'transactions',
+    recordId: tx.id,
+    action: 'upsert',
+    payload: sanitizeForFirestore(tx),
+    updatedAt: (tx as any).updatedAt || new Date().toISOString(),
+    version: Number((tx as any).version) || 1,
+    enqueuedAt: Date.now(),
+    retryCount: 0,
+  }));
+
+  await putOutboxBatch(outboxItems);
+  await refreshOutboxCount(effectiveUserId);
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    setSyncStatus('offline');
+    if (fullState) queueManager.enqueue(effectiveUserId, fullState);
+    return { success: true, persistedToCloud: false };
+  }
+
+  const readyUser = auth.currentUser || (await waitForAuthReady(3500));
+  if (!readyUser || readyUser.uid !== effectiveUserId) {
+    setSyncStatus('pending');
+    if (fullState) queueManager.enqueue(effectiveUserId, fullState);
+    return { success: true, persistedToCloud: false };
+  }
+
+  setSyncStatus('syncing');
+
+  const commitBatch = async () => {
+    const batch = writeBatch(db);
+    for (const tx of validTxs) {
+      const sanitizedTx = sanitizeForFirestore(tx);
+      batch.set(doc(db, 'users', effectiveUserId, 'transactions', tx.id), sanitizedTx, { merge: true });
+      batch.set(doc(db, 'users', effectiveUserId, 'ledger', tx.id), sanitizedTx, { merge: true });
+    }
+    await batch.commit();
+  };
+
+  try {
+    await getValidIdToken(false);
+    await commitBatch();
+    for (const tx of validTxs) {
+      registerInFlightTransaction(tx, true);
+    }
+    await removeOutboxItems(
+      effectiveUserId,
+      outboxItems.map((i) => i.opId)
+    );
+    await refreshOutboxCount(effectiveUserId);
+
+    if (isSupabaseConfigured()) {
+      batchUpsertTransactionsToSupabase(validTxs, effectiveUserId).catch((sbErr) =>
+        console.warn('[saveTransactionsBatchToDatabase] Supabase sync notice:', sbErr)
+      );
+    }
+
+    if (fullState) {
+      queueManager.enqueue(effectiveUserId, fullState);
+    }
+
+    setSyncStatus(currentPendingCount > 0 ? 'pending' : 'synced');
+    return { success: true, persistedToCloud: true };
+  } catch (err: any) {
+    const code = err?.code || '';
+    if (code === 'unauthenticated' || code === 'permission-denied') {
+      try {
+        const refreshed = await getValidIdToken(true);
+        if (refreshed) {
+          await commitBatch();
+          for (const tx of validTxs) registerInFlightTransaction(tx, true);
+          await removeOutboxItems(
+            effectiveUserId,
+            outboxItems.map((i) => i.opId)
+          );
+          await refreshOutboxCount(effectiveUserId);
+          setSyncStatus('synced');
+          return { success: true, persistedToCloud: true };
+        }
+      } catch (retryErr: any) {
+        err = retryErr;
+      }
+    }
+
+    classifyAndSetError(err, OperationType.WRITE, `users/${effectiveUserId}/transactions`);
+    if (fullState) queueManager.enqueue(effectiveUserId, fullState);
+    return {
+      success: false,
+      persistedToCloud: false,
+      error: err?.message || 'Database batch write failed.',
+    };
+  }
+}
+
+/**
+ * Direct, immediate write for a single transaction with persistent offline outbox backup.
  */
 export async function saveTransactionToDatabase(
   userId: string | undefined | null,
@@ -464,157 +986,102 @@ export async function saveTransactionToDatabase(
   if (!tx || !tx.id) {
     return { success: false, persistedToCloud: false, error: 'Invalid transaction payload: missing ID.' };
   }
-
-  // 1. Register in-flight immediately so no concurrent Firestore snapshot can erase this record
-  registerInFlightTransaction(tx, false);
-
-  // 2. Immediately persist to localStorage
-  if (fullState) {
-    persistStateToLocalStorage(userId, fullState);
-  } else {
-    try {
-      const existingRaw = localStorage.getItem('smart-ledger-data');
-      if (existingRaw) {
-        const parsed = JSON.parse(existingRaw) as AppState;
-        const existingTxs = parsed.transactions || [];
-        const existsIdx = existingTxs.findIndex((item) => item.id === tx.id);
-        const updatedTxs =
-          existsIdx >= 0
-            ? existingTxs.map((item) => (item.id === tx.id ? tx : item))
-            : [tx, ...existingTxs];
-        const updatedState = { ...parsed, transactions: updatedTxs };
-        persistStateToLocalStorage(userId, updatedState);
-      }
-    } catch (e) {
-      console.warn('[saveTransactionToDatabase] LocalStorage fallback update warning:', e);
-    }
-  }
-
-  const effectiveUserId = userId || auth.currentUser?.uid || getDeviceSession()?.userId;
-
-  // If no user ID or offline, keep queued for cloud sync and confirm local persistence
-  if (!effectiveUserId) {
-    return { success: true, persistedToCloud: false };
-  }
-
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    setSyncStatus('offline');
-    if (fullState) {
-      queueManager.enqueue(effectiveUserId, fullState);
-    }
-    return { success: true, persistedToCloud: false };
-  }
-
-  // 3. Check Firebase Auth readiness
-  const readyUser = auth.currentUser || (await waitForAuthReady(3500));
-  if (!readyUser || readyUser.uid !== effectiveUserId) {
-    // Remembered device session without live Firebase Auth token: queue & keep in localStorage
-    if (getDeviceSession()) {
-      setSyncStatus('synced');
-      return { success: true, persistedToCloud: false };
-    }
-    return {
-      success: true,
-      persistedToCloud: false
-    };
-  }
-
-  setSyncStatus('syncing');
-
-  const commitDirectWrite = async () => {
-    const sanitizedTx = sanitizeForFirestore(tx);
-    const txDocRef = doc(db, 'users', effectiveUserId, 'transactions', tx.id);
-    const ledgerDocRef = doc(db, 'users', effectiveUserId, 'ledger', tx.id);
-
-    const batch = writeBatch(db);
-    batch.set(txDocRef, sanitizedTx, { merge: true });
-    batch.set(ledgerDocRef, sanitizedTx, { merge: true });
-    await batch.commit();
-  };
-
-  try {
-    await getValidIdToken(false);
-    await commitDirectWrite();
-
-    // Mark confirmed in in-flight registry with fresh timestamp
-    registerInFlightTransaction(tx, true);
-
-    // Sync to Supabase in background/parallel if configured
-    if (isSupabaseConfigured()) {
-      try {
-        await upsertTransactionToSupabase(tx, effectiveUserId);
-      } catch (sbErr) {
-        console.warn('[saveTransactionToDatabase] Supabase sync notice:', sbErr);
-      }
-    }
-
-    // Also enqueue full state so summary/app state doc remains in sync
-    if (fullState) {
-      queueManager.enqueue(effectiveUserId, fullState);
-    }
-
-    setSyncStatus('synced');
-    console.log(`[Firestore Direct Save] Confirmed transaction ${tx.id} (${tx.type}) saved permanently for user ${effectiveUserId}`);
-    return { success: true, persistedToCloud: true };
-  } catch (err: any) {
-    const code = err?.code || '';
-    if (code === 'unauthenticated' || code === 'permission-denied') {
-      try {
-        const refreshed = await getValidIdToken(true);
-        if (refreshed) {
-          await commitDirectWrite();
-          registerInFlightTransaction(tx, true);
-          if (fullState) {
-            queueManager.enqueue(effectiveUserId, fullState);
-          }
-          setSyncStatus('synced');
-          return { success: true, persistedToCloud: true };
-        }
-      } catch (retryErr: any) {
-        err = retryErr;
-      }
-    }
-
-    console.error(`[Firestore Direct Save Error] Failed to commit transaction ${tx.id}:`, err);
-    classifyAndSetError(err, OperationType.WRITE, `users/${effectiveUserId}/transactions/${tx.id}`);
-
-    // Enqueue for background retry so data is still flushed automatically
-    if (fullState) {
-      queueManager.enqueue(effectiveUserId, fullState);
-    }
-
-    return {
-      success: false,
-      persistedToCloud: false,
-      error: err?.message || 'Database write failed. Please check your connection and try again.'
-    };
-  }
+  return saveTransactionsBatchToDatabase(userId, [tx], fullState);
 }
 
 /**
- * Robust Sync Queue Manager with Exponential Backoff
+ * Clears all cloud user data safely when user confirms full data reset.
  */
+export async function resetUserCloudData(userId: string | undefined | null): Promise<void> {
+  if (!userId) return;
+  await clearUserOutbox(userId);
+  const readyUser = auth.currentUser || (await waitForAuthReady(2500));
+  if (!readyUser || readyUser.uid !== userId) return;
+  try {
+    await getValidIdToken(false);
+    const colsToClear = ['transactions', 'ledger', ...ENTITY_COLLECTIONS];
+    for (const colName of colsToClear) {
+      const snap = await getDocs(collection(db, 'users', userId, colName));
+      if (!snap.empty) {
+        let batch = writeBatch(db);
+        let ops = 0;
+        for (const d of snap.docs) {
+          batch.delete(d.ref);
+          ops++;
+          if (ops >= 400) {
+            await batch.commit();
+            batch = writeBatch(db);
+            ops = 0;
+          }
+        }
+        if (ops > 0) await batch.commit();
+      }
+    }
+    await deleteDoc(doc(db, 'users', userId, 'app', 'state')).catch(() => {});
+  } catch (err) {
+    console.warn('[CloudSync] resetUserCloudData partial notice:', err);
+  }
+}
+
+async function refreshOutboxCount(userId: string): Promise<number> {
+  try {
+    const items = await getOutboxItems(userId);
+    setPendingOutboxCount(items.length);
+    return items.length;
+  } catch {
+    return currentPendingCount;
+  }
+}
+
+// ============================================================================
+// DURABLE SYNC QUEUE MANAGER (DELTA DIFF + PERSISTENT OUTBOX + BACKOFF)
+// ============================================================================
+
 class SyncQueueManager {
   private pendingState: { userId: string; state: AppState } | null = null;
   private lastSyncedHash: string = '';
+  private lastRecordDigests = new Map<string, string>(); // key: `${userId}:${collection}:${id}` -> digest
+  private lastAppStateDigest = new Map<string, string>(); // key: userId -> digest
   private isProcessing = false;
+  private isFlushingOutbox = false;
   private retryAttempt = 0;
-  private retryTimeout: NodeJS.Timeout | null = null;
-  private debounceTimer: NodeJS.Timeout | null = null;
+  private retryTimeout: ReturnType<typeof setTimeout> | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  public seedSyncedDigests(userId: string, state: AppState) {
+    if (!userId || !state) return;
+    for (const tx of state.transactions || []) {
+      if (tx?.id) {
+        this.lastRecordDigests.set(`${userId}:transactions:${tx.id}`, fnv1aHash(stableStringify(tx)));
+      }
+    }
+    for (const col of ENTITY_COLLECTIONS) {
+      const arr = ((state as any)[col] || []) as any[];
+      for (const item of arr) {
+        if (item?.id) {
+          this.lastRecordDigests.set(`${userId}:${col}:${item.id}`, fnv1aHash(stableStringify(item)));
+        }
+      }
+    }
+    this.lastAppStateDigest.set(
+      userId,
+      fnv1aHash(stableStringify(computeNonCollectionAppState(state)))
+    );
+    this.lastSyncedHash = computeStateHash(state);
+  }
 
   public enqueue(userId: string, state: AppState) {
-    if (!userId) {
-      console.warn('[Sync Queue] enqueue skipped: missing userId.');
-      return;
-    }
+    if (!userId) return;
 
-    // 1. Register all recent transactions in inFlightTransactionWrites & save locally immediately
     for (const tx of state.transactions || []) {
       if (tx && tx.id) {
         const existing = inFlightTransactionWrites.get(tx.id);
         if (!existing) {
           const createdOrUpdated = (tx as any).updatedAt || (tx as any).createdAt;
-          if (createdOrUpdated && Date.now() - new Date(createdOrUpdated).getTime() < IN_FLIGHT_RETENTION_MS) {
+          if (
+            createdOrUpdated &&
+            Date.now() - new Date(createdOrUpdated).getTime() < IN_FLIGHT_RETENTION_MS
+          ) {
             registerInFlightTransaction(tx, false);
           }
         } else {
@@ -625,20 +1092,174 @@ class SyncQueueManager {
 
     persistStateToLocalStorage(userId, state);
 
-    // 2. Compute comprehensive payload signature to detect any transaction field mutation
     const currentHash = computeStateHash(state);
-
     if (currentHash === this.lastSyncedHash && !this.pendingState) {
       return;
     }
 
     this.pendingState = { userId, state };
 
-    // Debounce writes by 250ms to coalesce rapid user interactions while minimizing window
+    // Persist changed state into durable outbox immediately so closing tab/refresh never loses mutations
+    this.persistStateDeltaToOutbox(userId, state).catch(() => {});
+
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.processQueue();
     }, 250);
+  }
+
+  private async persistStateDeltaToOutbox(userId: string, state: AppState) {
+    const outboxBatch: PersistentOutboxItem[] = [];
+    const nowMs = Date.now();
+    const nowIso = new Date().toISOString();
+
+    for (const tx of state.transactions || []) {
+      if (!tx?.id) continue;
+      const digest = fnv1aHash(stableStringify(tx));
+      if (this.lastRecordDigests.get(`${userId}:transactions:${tx.id}`) !== digest) {
+        outboxBatch.push({
+          opId: `${userId}:transactions:${tx.id}`,
+          userId,
+          collection: 'transactions',
+          recordId: tx.id,
+          action: 'upsert',
+          payload: sanitizeForFirestore(tx),
+          updatedAt: (tx as any).updatedAt || nowIso,
+          version: Number((tx as any).version) || 1,
+          enqueuedAt: nowMs,
+          retryCount: 0,
+        });
+      }
+    }
+
+    for (const col of ENTITY_COLLECTIONS) {
+      const items = ((state as any)[col] || []) as any[];
+      for (const item of items) {
+        if (!item?.id) continue;
+        const digest = fnv1aHash(stableStringify(item));
+        if (this.lastRecordDigests.get(`${userId}:${col}:${item.id}`) !== digest) {
+          outboxBatch.push({
+            opId: `${userId}:${col}:${item.id}`,
+            userId,
+            collection: col,
+            recordId: item.id,
+            action: 'upsert',
+            payload: sanitizeForFirestore(item),
+            updatedAt: item.updatedAt || nowIso,
+            version: Number(item.version) || 1,
+            enqueuedAt: nowMs,
+            retryCount: 0,
+          });
+        }
+      }
+    }
+
+    const appDoc = computeNonCollectionAppState(state);
+    const appDigest = fnv1aHash(stableStringify(appDoc));
+    if (this.lastAppStateDigest.get(userId) !== appDigest) {
+      outboxBatch.push({
+        opId: `${userId}:appState:state`,
+        userId,
+        collection: 'appState',
+        recordId: 'state',
+        action: 'set_state',
+        payload: sanitizeForFirestore(appDoc),
+        updatedAt: nowIso,
+        version: nowMs,
+        enqueuedAt: nowMs,
+        retryCount: 0,
+      });
+    }
+
+    if (outboxBatch.length > 0) {
+      await putOutboxBatch(outboxBatch);
+      await refreshOutboxCount(userId);
+    }
+  }
+
+  public async flushPersistentOutbox(userId: string): Promise<void> {
+    if (!userId || this.isFlushingOutbox) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    const items = await getOutboxItems(userId);
+    setPendingOutboxCount(items.length);
+    if (items.length === 0) return;
+
+    const readyUser = auth.currentUser || (await waitForAuthReady(3000));
+    if (!readyUser || readyUser.uid !== userId) {
+      setSyncStatus('pending');
+      return;
+    }
+
+    this.isFlushingOutbox = true;
+    setSyncStatus('syncing');
+
+    try {
+      await getValidIdToken(false);
+      let batch = writeBatch(db);
+      let ops = 0;
+      const committedOpIds: string[] = [];
+
+      const flushChunk = async () => {
+        if (ops > 0) {
+          await batch.commit();
+          batch = writeBatch(db);
+          ops = 0;
+        }
+      };
+
+      for (const item of items) {
+        if (item.collection === 'transactions') {
+          const txRef = doc(db, 'users', userId, 'transactions', item.recordId);
+          const ledgerRef = doc(db, 'users', userId, 'ledger', item.recordId);
+          if (item.action === 'delete') {
+            batch.delete(txRef);
+            batch.delete(ledgerRef);
+          } else if (item.payload) {
+            const clean = sanitizeForFirestore(item.payload);
+            batch.set(txRef, clean, { merge: true });
+            batch.set(ledgerRef, clean, { merge: true });
+          }
+          ops += 2;
+        } else if (item.collection === 'appState') {
+          if (item.payload) {
+            batch.set(
+              doc(db, 'users', userId, 'app', 'state'),
+              sanitizeForFirestore(item.payload),
+              { merge: true }
+            );
+            ops += 1;
+          }
+        } else {
+          const entityRef = doc(db, 'users', userId, item.collection, item.recordId);
+          if (item.action === 'delete') {
+            batch.delete(entityRef);
+          } else if (item.payload) {
+            batch.set(entityRef, sanitizeForFirestore(item.payload), { merge: true });
+          }
+          ops += 1;
+        }
+
+        committedOpIds.push(item.opId);
+        if (ops >= 380) {
+          await flushChunk();
+        }
+      }
+
+      await flushChunk();
+      await removeOutboxItems(userId, committedOpIds);
+      const remaining = await refreshOutboxCount(userId);
+      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
+      console.log(`[Persistent Outbox] Flushed ${committedOpIds.length} queued ops for user ${userId}.`);
+    } catch (err: any) {
+      console.warn('[Persistent Outbox] Flush retry needed:', err?.message || err);
+      classifyAndSetError(err, OperationType.WRITE, `users/${userId}`);
+    } finally {
+      this.isFlushingOutbox = false;
+    }
   }
 
   public triggerFlush() {
@@ -650,113 +1271,138 @@ class SyncQueueManager {
 
   private async processQueue() {
     if (this.isProcessing) return;
-    if (!this.pendingState) return;
+    if (!this.pendingState) {
+      const uid = auth.currentUser?.uid;
+      if (uid) await this.flushPersistentOutbox(uid);
+      return;
+    }
 
-    if (!navigator.onLine) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setSyncStatus('offline');
       return;
     }
 
-    // Capture the exact pendingState reference we are processing so concurrent enqueue() calls are never lost
     const snapshotBeingProcessed = this.pendingState;
     const { userId, state } = snapshotBeingProcessed;
 
-    // Wait for Firebase Auth to finish hydrating before checking currentUser
     const readyUser = auth.currentUser || (await waitForAuthReady(4000));
-
     if (!readyUser || readyUser.uid !== userId) {
-      // If user has a valid local device session, data is already persisted in localStorage;
-      // do not set false 'auth_error'!
-      if (getDeviceSession()) {
-        setSyncStatus(navigator.onLine ? 'synced' : 'offline');
-        return;
-      }
-      console.warn('[Sync Queue] No authenticated Firebase user after auth ready check.');
-      setSyncStatus('auth_error');
+      // Keep items safely inside persistent outbox and honestly show 'pending' instead of faking 'synced'
+      await this.persistStateDeltaToOutbox(userId, state);
+      setSyncStatus(getDeviceSession() ? 'pending' : 'auth_error');
       return;
     }
 
     this.isProcessing = true;
     setSyncStatus('syncing');
 
-    console.log(`[Sync Queue] Processing batch for user ${userId}. Tx count: ${state.transactions?.length || 0}`);
-
     try {
-      // Ensure token is valid & refreshed prior to Firestore batch write
       await getValidIdToken(false);
 
-      // 1. Prepare transactions & ledger batch
-      const txs = state.transactions || [];
-      const txCollectionRef = collection(db, 'users', userId, 'transactions');
-      const ledgerCollectionRef = collection(db, 'users', userId, 'ledger');
+      // Flush any earlier offline items first so causal order is preserved
+      await this.flushPersistentOutbox(userId);
 
       let batch = writeBatch(db);
-      let count = 0;
+      let opCount = 0;
+      const syncedDigestsToCommit: Array<[string, string]> = [];
+      const syncedOpIdsToRemove: string[] = [];
 
-      for (const tx of txs) {
-        if (!tx.id) continue;
-        const sanitizedTx = sanitizeForFirestore(tx);
-        const txDoc = doc(txCollectionRef, tx.id);
-        const ledgerDoc = doc(ledgerCollectionRef, tx.id);
-        batch.set(txDoc, sanitizedTx, { merge: true });
-        batch.set(ledgerDoc, sanitizedTx, { merge: true });
-        count += 2;
-
-        if (count >= 400) {
-          console.log(`[Firestore Write] Committing chunk batch of ${count} operations`);
+      const commitIfNeeded = async () => {
+        if (opCount > 0) {
           await batch.commit();
           batch = writeBatch(db);
-          count = 0;
+          opCount = 0;
+        }
+      };
+
+      // 1. Delta-sync changed transactions only
+      const txs = state.transactions || [];
+      for (const tx of txs) {
+        if (!tx?.id) continue;
+        const digest = fnv1aHash(stableStringify(tx));
+        const key = `${userId}:transactions:${tx.id}`;
+        if (this.lastRecordDigests.get(key) !== digest) {
+          const sanitizedTx = sanitizeForFirestore(tx);
+          batch.set(doc(db, 'users', userId, 'transactions', tx.id), sanitizedTx, { merge: true });
+          batch.set(doc(db, 'users', userId, 'ledger', tx.id), sanitizedTx, { merge: true });
+          opCount += 2;
+          syncedDigestsToCommit.push([key, digest]);
+          syncedOpIdsToRemove.push(key);
+          if (opCount >= 380) await commitIfNeeded();
         }
       }
 
-      if (count > 0) {
-        console.log(`[Firestore Write] Committing final transactions batch (${count} ops)`);
-        await batch.commit();
+      // 2. Delta-sync every entity subcollection (gullakEntries, savingsGoals, customers, etc.)
+      for (const col of ENTITY_COLLECTIONS) {
+        const items = ((state as any)[col] || []) as any[];
+        for (const item of items) {
+          if (!item?.id) continue;
+          const digest = fnv1aHash(stableStringify(item));
+          const key = `${userId}:${col}:${item.id}`;
+          if (this.lastRecordDigests.get(key) !== digest) {
+            const sanitizedItem = sanitizeForFirestore(item);
+            batch.set(doc(db, 'users', userId, col, item.id), sanitizedItem, { merge: true });
+            opCount += 1;
+            syncedDigestsToCommit.push([key, digest]);
+            syncedOpIdsToRemove.push(key);
+            if (opCount >= 380) await commitIfNeeded();
+          }
+        }
       }
 
-      // Mark all synced transactions as confirmed in the in-flight registry
+      // 3. Delta-sync compact app/state summary document
+      const appDoc = computeNonCollectionAppState(state);
+      const appDigest = fnv1aHash(stableStringify(appDoc));
+      let updatedAppDigest = false;
+      if (this.lastAppStateDigest.get(userId) !== appDigest) {
+        batch.set(doc(db, 'users', userId, 'app', 'state'), sanitizeForFirestore(appDoc), {
+          merge: true,
+        });
+        opCount += 1;
+        syncedOpIdsToRemove.push(`${userId}:appState:state`);
+        updatedAppDigest = true;
+      }
+
+      await commitIfNeeded();
+
+      for (const [key, digest] of syncedDigestsToCommit) {
+        this.lastRecordDigests.set(key, digest);
+      }
+      if (updatedAppDigest) {
+        this.lastAppStateDigest.set(userId, appDigest);
+      }
+      if (syncedOpIdsToRemove.length > 0) {
+        await removeOutboxItems(userId, syncedOpIdsToRemove);
+      }
+
       for (const tx of txs) {
         if (tx && tx.id && inFlightTransactionWrites.has(tx.id)) {
           registerInFlightTransaction(tx, true);
         }
       }
 
-      // 2. Synchronize App State Document
-      const stateToSave = sanitizeForFirestore({ ...state });
-      delete (stateToSave as any).transactions;
-
-      const stateDocRef = doc(db, 'users', userId, 'app', 'state');
-      console.log('[Firestore Write] Committing app state document');
-      await setDoc(stateDocRef, stateToSave, { merge: true });
-
-      // 3. Synchronize with Supabase in parallel if configured
+      // 4. Optional Supabase mirror if configured
       if (isSupabaseConfigured()) {
         try {
-          if (txs.length > 0) {
+          if (txs.length > 0 && syncedOpIdsToRemove.some((id) => id.includes(':transactions:'))) {
             await batchUpsertTransactionsToSupabase(txs, userId);
           }
           await syncFullAppStateToSupabase(userId, state);
-          console.log(`[Supabase Sync] Successfully synchronized all ledger data to Supabase for user ${userId}`);
         } catch (supabaseErr) {
           console.warn('[Supabase Sync Warning] Background Supabase sync notice:', supabaseErr);
         }
       }
 
-      // Successful completion
-      console.log(`[Firebase Sync] Successfully synchronized all ledger data for user ${userId}`);
       this.lastSyncedHash = computeStateHash(state);
-
-      // Only clear pendingState if no newer state was enqueued while we were awaiting Firestore/Supabase
       if (this.pendingState === snapshotBeingProcessed) {
         this.pendingState = null;
       }
       this.retryAttempt = 0;
-      setSyncStatus('synced');
+      const remaining = await refreshOutboxCount(userId);
+      setSyncStatus(remaining > 0 ? 'pending' : 'synced');
     } catch (err: any) {
       console.error(`[Sync Queue Error] Sync failed for user ${userId}:`, err);
 
-      // Force token refresh on auth/permission error before scheduling retry
       const code = err?.code || '';
       if (code === 'unauthenticated' || code === 'permission-denied') {
         await getValidIdToken(true).catch(() => {});
@@ -764,18 +1410,14 @@ class SyncQueueManager {
 
       classifyAndSetError(err, OperationType.WRITE, `users/${userId}`);
 
-      // Schedule exponential backoff retry
       this.retryAttempt++;
-      const backoffMs = Math.min(1500 * Math.pow(1.5, this.retryAttempt), 15000);
-      console.log(`[Sync Queue] Scheduling automatic retry #${this.retryAttempt} in ${Math.round(backoffMs)}ms...`);
-      
+      const backoffMs = Math.min(1500 * Math.pow(1.5, this.retryAttempt), 30000);
       if (this.retryTimeout) clearTimeout(this.retryTimeout);
       this.retryTimeout = setTimeout(() => {
         this.processQueue();
       }, backoffMs);
     } finally {
       this.isProcessing = false;
-      // If a newer state was enqueued while this batch was in flight and no retry timer is pending, process it immediately
       if (this.pendingState && this.retryAttempt === 0) {
         setTimeout(() => this.processQueue(), 50);
       }
@@ -786,22 +1428,54 @@ class SyncQueueManager {
 export const queueManager = new SyncQueueManager();
 
 /**
+ * Public function to queue any state mutation to Firestore & cross-tab storage
+ */
+export function queueStateSync(userId: string, state: AppState) {
+  queueManager.enqueue(userId, state);
+}
+
+/**
  * Direct fetch helper for initial data loads or manual retries
  */
-export async function fetchUserState(userId: string): Promise<{ state: Partial<AppState>; transactions: Transaction[] } | null> {
+export async function fetchUserState(
+  userId: string
+): Promise<{ state: Partial<AppState>; transactions: Transaction[] } | null> {
   if (!userId) return null;
+
+  const outbox = await getOutboxItems(userId);
+  setPendingOutboxCount(outbox.length);
 
   const readyUser = auth.currentUser || (await waitForAuthReady(4000));
   if (!readyUser || readyUser.uid !== userId) {
-    // Fall back to local cache if Firebase user isn't active
     try {
       const cached = localStorage.getItem(`smart-ledger-cache-${userId}`);
       if (cached) {
         const parsed = JSON.parse(cached);
-        setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+        const stateObj: Partial<AppState> = { ...(parsed.state || {}) };
+        for (const col of ENTITY_COLLECTIONS) {
+          (stateObj as any)[col] = mergeCollectionRecords(
+            userId,
+            col,
+            [],
+            (stateObj as any)[col] || [],
+            [],
+            outbox
+          );
+        }
+        setSyncStatus(
+          typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'offline'
+            : outbox.length > 0
+              ? 'pending'
+              : 'auth_error'
+        );
         return {
-          state: parsed.state || {},
-          transactions: mergeWithInFlightTransactions(parsed.transactions || []),
+          state: stateObj,
+          transactions: mergeWithInFlightTransactions(
+            parsed.transactions || [],
+            [],
+            userId
+          ),
         };
       }
     } catch {}
@@ -812,28 +1486,57 @@ export async function fetchUserState(userId: string): Promise<{ state: Partial<A
     const stateDocRef = doc(db, 'users', userId, 'app', 'state');
     const txCollectionRef = collection(db, 'users', userId, 'transactions');
 
-    const [stateSnap, txSnap] = await Promise.all([
-      import('firebase/firestore').then(m => m.getDoc(stateDocRef)),
-      getDocs(txCollectionRef)
+    const [stateSnap, txSnap, ...entitySnaps] = await Promise.all([
+      getDoc(stateDocRef),
+      getDocs(txCollectionRef),
+      ...ENTITY_COLLECTIONS.map((col) => getDocs(collection(db, 'users', userId, col))),
     ]);
 
     const stateData = stateSnap.exists() ? (stateSnap.data() as Partial<AppState>) : {};
-    const rawTransactions = txSnap.docs.map(d => d.data() as Transaction);
-    const transactions = mergeWithInFlightTransactions(rawTransactions);
+    const rawTransactions = txSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Transaction));
 
-    console.log('[Firestore Direct Fetch] Success. State loaded:', stateSnap.exists(), 'Tx count:', transactions.length);
-    setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+    // Overlay any unsent transaction outbox items on top of remote snapshot
+    const outboxTxs = outbox
+      .filter((o) => o.collection === 'transactions' && o.action === 'upsert' && o.payload)
+      .map((o) => o.payload as Transaction);
+    const transactions = mergeWithInFlightTransactions(rawTransactions, outboxTxs, userId).filter(
+      (tx) => !outbox.some((o) => o.collection === 'transactions' && o.action === 'delete' && o.recordId === tx.id)
+    );
+
+    ENTITY_COLLECTIONS.forEach((col, idx) => {
+      const snap = entitySnaps[idx];
+      const remoteDocs = snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+      (stateData as any)[col] = mergeCollectionRecords(
+        userId,
+        col,
+        remoteDocs,
+        (stateData as any)[col] || [],
+        [],
+        outbox
+      );
+    });
+
+    setSyncStatus(
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'offline'
+        : outbox.length > 0
+          ? 'pending'
+          : 'synced'
+    );
     return { state: stateData, transactions };
   };
 
   try {
-    console.log('[Firestore Direct Fetch] Fetching complete state for user:', userId);
     await getValidIdToken(false);
-    return await executeFetch();
+    const result = await executeFetch();
+    // Attempt flushing any persistent offline outbox items after fetch
+    if (outbox.length > 0) {
+      queueManager.flushPersistentOutbox(userId).catch(() => {});
+    }
+    return result;
   } catch (err: any) {
     const code = err?.code || '';
     if (code === 'unauthenticated' || code === 'permission-denied') {
-      console.log('[Firestore Direct Fetch] Token expired — refreshing token and retrying once...');
       const refreshed = await getValidIdToken(true);
       if (refreshed) {
         try {
@@ -851,75 +1554,121 @@ export async function fetchUserState(userId: string): Promise<{ state: Partial<A
 }
 
 /**
- * Public function to queue any state mutation to Firestore
- */
-export function queueStateSync(userId: string, state: AppState) {
-  queueManager.enqueue(userId, state);
-}
-
-/**
- * Real-time state subscription for the authenticated user with automatic token refresh & listener self-healing
+ * Real-time state subscription for the authenticated user with subcollection listeners,
+ * persistent outbox protection, unlimited bounded self-healing reconnection, and cross-tab sync.
  */
 export const subscribeToState = (
-  userId: string, 
+  userId: string,
   onUpdate: (state: Partial<AppState>) => void,
   onError?: (err: any) => void
 ): Unsubscribe => {
   if (!userId) {
-    console.warn('[CloudSync] subscribeToState called without userId');
     return () => {};
   }
 
-  console.log('[Firestore Read] Initializing real-time listeners for user:', userId);
-
   const stateDocRef = doc(db, 'users', userId, 'app', 'state');
   const txCollectionRef = collection(db, 'users', userId, 'transactions');
-  
+
   let currentState: Partial<AppState> | null = null;
   let currentTransactions: Transaction[] = [];
+  const subcollectionState: SubcollectionSnapshots = createEmptySubcollectionSnapshots();
+  let cachedOutbox: PersistentOutboxItem[] = [];
+
   let isInitialTxLoaded = false;
   let isInitialStateLoaded = false;
-  let unsubState: Unsubscribe | null = null;
-  let unsubTx: Unsubscribe | null = null;
+  const activeUnsubs: Unsubscribe[] = [];
   let isDisposed = false;
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatCheckTimer: ReturnType<typeof setInterval> | null = null;
 
   setSyncStatus('syncing');
 
-  const notifyUpdate = () => {
+  const refreshCachedOutbox = async () => {
+    cachedOutbox = await getOutboxItems(userId);
+    setPendingOutboxCount(cachedOutbox.length);
+  };
+
+  const notifyUpdate = async () => {
     if (isDisposed) return;
-    // Merge remote snapshot transactions with any in-flight/recently committed local transactions
-    // so a snapshot firing before a write settles can NEVER wipe out newly created Due Money entries
-    const safeTransactions = mergeWithInFlightTransactions(currentTransactions);
-    console.log('[Firestore Read] Dispatching remote state update. State doc loaded:', isInitialStateLoaded, 'Tx count:', safeTransactions.length);
+    await refreshCachedOutbox();
+
+    const outboxTxs = cachedOutbox
+      .filter((o) => o.collection === 'transactions' && o.action === 'upsert' && o.payload)
+      .map((o) => o.payload as Transaction);
+
+    const safeTransactions = mergeWithInFlightTransactions(
+      currentTransactions,
+      outboxTxs,
+      userId
+    ).filter(
+      (tx) =>
+        !cachedOutbox.some(
+          (o) => o.collection === 'transactions' && o.action === 'delete' && o.recordId === tx.id
+        )
+    );
+
     const mergedState: Partial<AppState> = {
       ...(currentState || {}),
-      transactions: safeTransactions
+      transactions: safeTransactions,
     };
-    
+
+    for (const col of ENTITY_COLLECTIONS) {
+      const legacyArr = ((currentState as any)?.[col] || []) as any[];
+      const remoteArr = (subcollectionState[col] || []) as any[];
+      (mergedState as any)[col] = mergeCollectionRecords(
+        userId,
+        col,
+        remoteArr,
+        legacyArr,
+        [],
+        cachedOutbox
+      );
+    }
+
     try {
       onUpdate(mergedState);
     } catch (err) {
       console.error('[CloudSync] Exception in onUpdate handler:', err);
     }
 
-    if (!navigator.onLine) {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setSyncStatus('offline');
+    } else if (cachedOutbox.length > 0) {
+      setSyncStatus('pending');
+      queueManager.flushPersistentOutbox(userId).catch(() => {});
     } else {
       setSyncStatus('synced');
     }
   };
 
   const cleanupCurrentSnapshots = () => {
-    if (unsubState) {
-      try { unsubState(); } catch {}
-      unsubState = null;
+    while (activeUnsubs.length > 0) {
+      const u = activeUnsubs.pop();
+      try {
+        u?.();
+      } catch {}
     }
-    if (unsubTx) {
-      try { unsubTx(); } catch {}
-      unsubTx = null;
-    }
+  };
+
+  const scheduleReconnect = () => {
+    if (isDisposed) return;
+    reconnectAttempts++;
+    const delayMs = Math.min(1500 * Math.pow(1.5, Math.min(reconnectAttempts, 8)), 30000);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(async () => {
+      if (isDisposed) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        scheduleReconnect();
+        return;
+      }
+      const freshToken = await getValidIdToken(true).catch(() => null);
+      if (freshToken && !isDisposed) {
+        attachSnapshots();
+      } else {
+        scheduleReconnect();
+      }
+    }, delayMs);
   };
 
   const handleListenerError = async (error: any, opType: OperationType, path: string) => {
@@ -935,29 +1684,16 @@ export const subscribeToState = (
       msg.includes('token') ||
       msg.includes('permission');
 
-    if (isAuthOrPermError && reconnectAttempts < 5) {
-      reconnectAttempts++;
-      const delayMs = Math.min(1000 * Math.pow(1.5, reconnectAttempts), 10000);
-      console.log(`[Firestore Read] Refreshing token and re-attaching snapshot listeners (attempt ${reconnectAttempts}/5) in ${Math.round(delayMs)}ms...`);
-
+    if (isAuthOrPermError || code === 'unavailable') {
       cleanupCurrentSnapshots();
-
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(async () => {
-        if (isDisposed) return;
-        const freshToken = await getValidIdToken(true);
-        if (freshToken && !isDisposed) {
-          attachSnapshots();
-        } else {
-          classifyAndSetError(error, opType, path);
-        }
-      }, delayMs);
-      return;
+      scheduleReconnect();
     }
 
     classifyAndSetError(error, opType, path);
     if (onError) {
-      try { onError(error); } catch (e) { console.error(e); }
+      try {
+        onError(error);
+      } catch {}
     }
   };
 
@@ -965,13 +1701,12 @@ export const subscribeToState = (
     if (isDisposed) return;
     cleanupCurrentSnapshots();
 
-    unsubState = onSnapshot(
+    const unsubState = onSnapshot(
       stateDocRef,
       { includeMetadataChanges: true },
       (docSnap) => {
         if (isDisposed) return;
         reconnectAttempts = 0;
-        console.log('[Firestore Read] App state snapshot received. Exists:', docSnap.exists(), 'fromCache:', docSnap.metadata.fromCache);
         if (docSnap.exists()) {
           currentState = docSnap.data() as Partial<AppState>;
         }
@@ -988,16 +1723,15 @@ export const subscribeToState = (
         }
       }
     );
+    activeUnsubs.push(unsubState);
 
-    unsubTx = onSnapshot(
+    const unsubTx = onSnapshot(
       txCollectionRef,
       { includeMetadataChanges: true },
       (snapshot) => {
         if (isDisposed) return;
         reconnectAttempts = 0;
-        console.log('[Firestore Read] Transactions snapshot received. Count:', snapshot.docs.length, 'fromCache:', snapshot.metadata.fromCache);
-        currentTransactions = snapshot.docs.map((d) => d.data() as Transaction);
-        currentTransactions = mergeWithInFlightTransactions(currentTransactions);
+        currentTransactions = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as Transaction));
         isInitialTxLoaded = true;
         if (isInitialStateLoaded) {
           notifyUpdate();
@@ -1011,10 +1745,43 @@ export const subscribeToState = (
         }
       }
     );
+    activeUnsubs.push(unsubTx);
+
+    // Subscribe to every entity subcollection so changes on other tabs/devices sync immediately
+    for (const col of ENTITY_COLLECTIONS) {
+      const colRef = collection(db, 'users', userId, col);
+      const unsubCol = onSnapshot(
+        colRef,
+        (snapshot) => {
+          if (isDisposed) return;
+          reconnectAttempts = 0;
+          subcollectionState[col] = snapshot.docs.map((d) => ({ ...d.data(), id: d.id }));
+          if (isInitialStateLoaded && isInitialTxLoaded) {
+            notifyUpdate();
+          }
+        },
+        (error) => {
+          // Non-fatal per-subcollection warning; fallback app/state doc still operates
+          console.warn(`[Firestore Read Notice] Subcollection ${col}:`, error?.code || error?.message);
+        }
+      );
+      activeUnsubs.push(unsubCol);
+    }
   };
 
-  // Ensure auth is ready and token is valid BEFORE attaching Firestore listeners
+  // Self-healing periodic check: flush persistent outbox & recover if stuck in auth/network error
+  heartbeatCheckTimer = setInterval(async () => {
+    if (isDisposed) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const outbox = await getOutboxItems(userId);
+    setPendingOutboxCount(outbox.length);
+    if (outbox.length > 0 && auth.currentUser?.uid === userId) {
+      queueManager.flushPersistentOutbox(userId).catch(() => {});
+    }
+  }, 15000);
+
   (async () => {
+    await refreshCachedOutbox();
     const readyUser = auth.currentUser || (await waitForAuthReady(4000));
     if (isDisposed) return;
     if (readyUser && readyUser.uid === userId) {
@@ -1026,92 +1793,154 @@ export const subscribeToState = (
   })();
 
   return () => {
-    console.log('[Firestore Read] Cleaning up snapshot listeners for user:', userId);
     isDisposed = true;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (heartbeatCheckTimer) {
+      clearInterval(heartbeatCheckTimer);
+      heartbeatCheckTimer = null;
     }
     cleanupCurrentSnapshots();
   };
 };
 
 /**
- * Migration helper: Detects any existing local data in localStorage on login and uploads it safely.
+ * Migration helper: Migrates existing localStorage data (smart-ledger-data, smartledger_manual_goals,
+ * smartledger_money_goal) AND legacy app/state arrays safely to Firestore subcollections without overwriting newer cloud data.
  */
-export async function migrateLocalDataToCloud(userId: string, defaultState: AppState): Promise<boolean> {
+export async function migrateLocalDataToCloud(
+  userId: string,
+  _defaultState: AppState
+): Promise<boolean> {
   if (!userId) return false;
   try {
-    const migrationFlagKey = `smartledger_migrated_${userId}`;
-    const alreadyMigrated = localStorage.getItem(migrationFlagKey);
+    const readyUser = auth.currentUser || (await waitForAuthReady(3000));
+    if (!readyUser || readyUser.uid !== userId) return false;
+
+    const migrationFlagKey = `smartledger_migrated_v2_${userId}`;
+    if (localStorage.getItem(migrationFlagKey) === 'true') {
+      return false;
+    }
+
     const localSaved = localStorage.getItem('smart-ledger-data');
+    const localData: Partial<AppState> = localSaved ? JSON.parse(localSaved) : {};
 
-    if (!localSaved || alreadyMigrated === 'true') {
-      return false;
-    }
-
-    const localData = JSON.parse(localSaved) as AppState;
-    if (!localData || (!localData.transactions?.length && !localData.startingBalance && !localData.customers?.length)) {
-      localStorage.setItem(migrationFlagKey, 'true');
-      return false;
-    }
-
-    console.log('[Migration] Migrating local data to Firestore for user:', userId);
-    setSyncStatus('syncing');
-
-    // Check if cloud already has transactions
-    const txRef = collection(db, 'users', userId, 'transactions');
-    const existingCloudTx = await getDocs(txRef);
-
-    if (existingCloudTx.empty && localData.transactions?.length) {
-      let batch = writeBatch(db);
-      let opCount = 0;
-
-      for (const tx of localData.transactions) {
-        const sanitizedTx = sanitizeForFirestore(tx);
-        const txDoc = doc(txRef, tx.id);
-        const ledgerDoc = doc(db, 'users', userId, 'ledger', tx.id);
-        batch.set(txDoc, sanitizedTx, { merge: true });
-        batch.set(ledgerDoc, sanitizedTx, { merge: true });
-        opCount += 2;
-
-        if (opCount >= 400) {
-          await batch.commit();
-          batch = writeBatch(db);
-          opCount = 0;
+    // Also migrate legacy localStorage-only manual goals and money goal
+    let legacyGoals: SavingsGoal[] = [];
+    try {
+      const rawGoals = localStorage.getItem('smartledger_manual_goals');
+      if (rawGoals) {
+        const parsed = JSON.parse(rawGoals);
+        if (Array.isArray(parsed)) {
+          legacyGoals = parsed.map((g: any) => ({
+            id: String(g.id || crypto.randomUUID()),
+            name: String(g.name || 'Savings Goal'),
+            targetAmount: Number(g.targetAmount) || 0,
+            savedAmount: Number(g.currentAmount ?? g.savedAmount) || 0,
+            deadline: g.deadline || '',
+            createdAt: g.createdAt || new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            version: 1,
+          }));
         }
       }
+    } catch {}
 
-      if (opCount > 0) {
+    let legacyMoneyGoal: number | undefined;
+    try {
+      const rawMoneyGoal = localStorage.getItem('smartledger_money_goal');
+      if (rawMoneyGoal && Number(rawMoneyGoal) > 0) {
+        legacyMoneyGoal = Number(rawMoneyGoal);
+      }
+    } catch {}
+
+    const stateDocRef = doc(db, 'users', userId, 'app', 'state');
+    const [existingStateSnap, existingTxSnap] = await Promise.all([
+      getDoc(stateDocRef),
+      getDocs(collection(db, 'users', userId, 'transactions')),
+    ]);
+    const cloudState = existingStateSnap.exists() ? (existingStateSnap.data() as Partial<AppState>) : {};
+
+    let batch = writeBatch(db);
+    let opCount = 0;
+
+    const commitBatchIfBig = async () => {
+      if (opCount >= 380) {
         await batch.commit();
+        batch = writeBatch(db);
+        opCount = 0;
+      }
+    };
+
+    if (existingTxSnap.empty && localData.transactions?.length) {
+      for (const tx of localData.transactions) {
+        if (!tx?.id) continue;
+        const cleanTx = sanitizeForFirestore(tx);
+        batch.set(doc(db, 'users', userId, 'transactions', tx.id), cleanTx, { merge: true });
+        batch.set(doc(db, 'users', userId, 'ledger', tx.id), cleanTx, { merge: true });
+        opCount += 2;
+        await commitBatchIfBig();
       }
     }
 
-    // Save initial state
-    const stateDocRef = doc(db, 'users', userId, 'app', 'state');
-    const stateToSave = sanitizeForFirestore({ ...localData });
-    delete (stateToSave as any).transactions;
-    await setDoc(stateDocRef, stateToSave, { merge: true });
+    // Backfill subcollections from cloud app/state OR localData + legacyGoals
+    for (const col of ENTITY_COLLECTIONS) {
+      const combined = new Map<string, any>();
+      const localArr = ((localData as any)[col] || []) as any[];
+      const cloudArr = ((cloudState as any)[col] || []) as any[];
+      for (const item of localArr) if (item?.id) combined.set(item.id, item);
+      for (const item of cloudArr) if (item?.id) combined.set(item.id, item);
+      if (col === 'savingsGoals') {
+        for (const g of legacyGoals) if (!combined.has(g.id)) combined.set(g.id, g);
+      }
 
-    // Migrate to Supabase as well if configured
+      if (combined.size > 0) {
+        const existingSubSnap = await getDocs(collection(db, 'users', userId, col));
+        const existingIds = new Set(existingSubSnap.docs.map((d) => d.id));
+        for (const [id, item] of combined.entries()) {
+          if (!existingIds.has(id)) {
+            batch.set(doc(db, 'users', userId, col, id), sanitizeForFirestore(item), { merge: true });
+            opCount += 1;
+            await commitBatchIfBig();
+          }
+        }
+      }
+    }
+
+    if (legacyMoneyGoal && !cloudState.userProfile?.moneyGoal) {
+      batch.set(
+        stateDocRef,
+        sanitizeForFirestore({
+          userProfile: {
+            ...(cloudState.userProfile || {}),
+            moneyGoal: legacyMoneyGoal,
+            updatedAt: new Date().toISOString(),
+          },
+        }),
+        { merge: true }
+      );
+      opCount += 1;
+    }
+
+    if (opCount > 0) {
+      await batch.commit();
+    }
+
     if (isSupabaseConfigured() && localData.transactions?.length) {
       try {
         await batchUpsertTransactionsToSupabase(localData.transactions, userId);
-        await syncFullAppStateToSupabase(userId, localData);
-        console.log('[Migration] Local data also migrated to Supabase successfully.');
-      } catch (sbErr) {
-        console.warn('[Migration Warning] Supabase migration notice:', sbErr);
-      }
+        await syncFullAppStateToSupabase(userId, localData as AppState);
+      } catch {}
     }
 
-    // Mark as migrated
     localStorage.setItem(migrationFlagKey, 'true');
-    console.log('[Migration] Local data migration completed successfully.');
+    localStorage.setItem(`smartledger_migrated_${userId}`, 'true');
     setSyncStatus('synced');
     return true;
   } catch (err) {
     console.error('[Migration Error] Data migration error:', err);
-    classifyAndSetError(err, OperationType.WRITE, `users/${userId}/migration`);
     return false;
   }
 }

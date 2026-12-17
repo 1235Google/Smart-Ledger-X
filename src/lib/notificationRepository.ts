@@ -15,7 +15,7 @@ import {
   writeBatch,
   serverTimestamp 
 } from 'firebase/firestore';
-import { db, auth } from './firebase';
+import { db, auth, getValidIdToken, handleFirestoreError, OperationType } from './firebase';
 import { 
   AppNotification, 
   NotificationType, 
@@ -117,10 +117,11 @@ export async function createNotification(params: {
   metadata?: Record<string, any>;
 }): Promise<string | null> {
   const currentUid = params.userId || auth.currentUser?.uid;
-  if (!currentUid) {
-    console.log('[NotificationRepository] Skipping: No authenticated user.');
+  if (!currentUid || !auth.currentUser) {
     return null;
   }
+
+  await getValidIdToken(false);
 
   const category = params.category || deriveCategory(params.type);
   const action = deriveAction(params.type);
@@ -136,7 +137,6 @@ export async function createNotification(params: {
       const dupQuery = query(userNotifsCol, where('eventKey', '==', params.eventKey), limit(1));
       const existing = await getDocs(dupQuery);
       if (!existing.empty) {
-        // Already exists
         return existing.docs[0].id;
       }
     } catch (e) {
@@ -164,7 +164,22 @@ export async function createNotification(params: {
   try {
     // 1. Primary path: users/{uid}/notifications
     const userNotifsRef = collection(db, 'users', currentUid, 'notifications');
-    const docRef = await addDoc(userNotifsRef, notifPayload);
+    let docRef;
+    try {
+      docRef = await addDoc(userNotifsRef, notifPayload);
+    } catch (writeErr: any) {
+      const code = writeErr?.code || '';
+      if ((code === 'unauthenticated' || code === 'permission-denied') && auth.currentUser) {
+        const refreshed = await getValidIdToken(true);
+        if (refreshed) {
+          docRef = await addDoc(userNotifsRef, notifPayload);
+        } else {
+          throw writeErr;
+        }
+      } else {
+        throw writeErr;
+      }
+    }
 
     // Also write to global notifications collection for backward compatibility if needed
     try {
@@ -190,7 +205,7 @@ export async function createNotification(params: {
 
     return docRef.id;
   } catch (error) {
-    console.error('[NotificationRepository Error] Failed to create notification:', error);
+    handleFirestoreError(error, OperationType.CREATE, `users/${currentUid}/notifications`);
     return null;
   }
 }
@@ -207,82 +222,78 @@ export function subscribeUserNotifications(
     return () => {};
   }
 
-  const userNotifsRef = collection(db, 'users', userId, 'notifications');
-  const q = query(userNotifsRef, limit(100));
+  let disposed = false;
+  let activeUnsub: (() => void) | null = null;
 
-  const unsubscribe = onSnapshot(
-    q,
-    (snapshot) => {
-      const items: AppNotification[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        items.push({
-          id: docSnap.id,
-          userId: data.userId || userId,
-          type: data.type as NotificationType,
-          category: data.category || deriveCategory(data.type),
-          title: data.title || '',
-          message: data.message || '',
-          createdAt: data.createdAt || new Date().toISOString(),
-          timestamp: data.timestamp || new Date(data.createdAt || Date.now()).getTime(),
-          read: !!data.read,
-          actionUrl: data.actionUrl || deriveAction(data.type).url,
-          actionLabel: data.actionLabel || deriveAction(data.type).label,
-          priority: data.priority || 'medium',
-          referenceId: data.referenceId || '',
-          eventKey: data.eventKey || '',
-          metadata: data.metadata || {},
-        });
+  const mapSnapshot = (snapshot: any): AppNotification[] => {
+    const items: AppNotification[] = [];
+    snapshot.forEach((docSnap: any) => {
+      const data = docSnap.data();
+      items.push({
+        id: docSnap.id,
+        userId: data.userId || userId,
+        type: data.type as NotificationType,
+        category: data.category || deriveCategory(data.type),
+        title: data.title || '',
+        message: data.message || '',
+        createdAt: data.createdAt || new Date().toISOString(),
+        timestamp: data.timestamp || new Date(data.createdAt || Date.now()).getTime(),
+        read: !!data.read,
+        actionUrl: data.actionUrl || deriveAction(data.type).url,
+        actionLabel: data.actionLabel || deriveAction(data.type).label,
+        priority: data.priority || 'medium',
+        referenceId: data.referenceId || '',
+        eventKey: data.eventKey || '',
+        metadata: data.metadata || {},
       });
+    });
 
-      // Sort newest first
-      items.sort((a, b) => {
-        const tB = b.timestamp || new Date(b.createdAt).getTime();
-        const tA = a.timestamp || new Date(a.createdAt).getTime();
-        return tB - tA;
-      });
+    items.sort((a, b) => {
+      const tB = b.timestamp || new Date(b.createdAt).getTime();
+      const tA = a.timestamp || new Date(a.createdAt).getTime();
+      return tB - tA;
+    });
+    return items;
+  };
 
-      onData(items);
-    },
-    (error) => {
-      console.warn('[NotificationRepository] Primary listener error:', error?.message);
-      // Fallback query without custom index
-      const fallbackUnsub = onSnapshot(
-        userNotifsRef,
-        (snap) => {
-          const items: AppNotification[] = [];
-          snap.forEach((docSnap) => {
-            const data = docSnap.data();
-            items.push({
-              id: docSnap.id,
-              userId: data.userId || userId,
-              type: data.type as NotificationType,
-              category: data.category || deriveCategory(data.type),
-              title: data.title || '',
-              message: data.message || '',
-              createdAt: data.createdAt || new Date().toISOString(),
-              timestamp: data.timestamp || new Date(data.createdAt || Date.now()).getTime(),
-              read: !!data.read,
-              actionUrl: data.actionUrl,
-              actionLabel: data.actionLabel,
-              priority: data.priority || 'medium',
-              referenceId: data.referenceId || '',
-              eventKey: data.eventKey || '',
-              metadata: data.metadata || {},
-            });
-          });
-          items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          onData(items);
-        },
-        (err2) => {
-          console.error('[NotificationRepository] Fallback listener failed:', err2);
+  const attach = (useFallback = false) => {
+    if (disposed) return;
+    if (activeUnsub) activeUnsub();
+    const userNotifsRef = collection(db, 'users', userId, 'notifications');
+    const q = useFallback ? userNotifsRef : query(userNotifsRef, limit(100));
+
+    activeUnsub = onSnapshot(
+      q,
+      (snapshot) => {
+        onData(mapSnapshot(snapshot));
+      },
+      async (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${userId}/notifications`);
+        const code = error?.code || '';
+        if ((code === 'unauthenticated' || code === 'permission-denied') && auth.currentUser && !disposed) {
+          const refreshed = await getValidIdToken(true).catch(() => null);
+          if (refreshed && !disposed) {
+            attach(false);
+            return;
+          }
         }
-      );
-      return fallbackUnsub;
-    }
-  );
+        if (!useFallback && !disposed) {
+          attach(true);
+        }
+      }
+    );
+  };
 
-  return () => unsubscribe();
+  getValidIdToken(false)
+    .catch(() => null)
+    .finally(() => {
+      if (!disposed) attach(false);
+    });
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) activeUnsub();
+  };
 }
 
 /**

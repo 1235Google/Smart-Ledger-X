@@ -1,6 +1,7 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useStore } from '../context/StoreContext';
+import { isActivePendingTransaction, roundCurrency, getLocalTodayString } from '../lib/financeMath';
 import { 
   User, Mail, Phone, MapPin, Globe, Building2, BadgeCheck, 
   Calendar, ShieldCheck, Smartphone, Edit3, Share2, Download, 
@@ -14,32 +15,50 @@ import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'rec
 import PremiumProfileCard from '../components/ui/PremiumProfileCard';
 
 export default function Profile() {
-  const { userProfile, customers, transactions, updateUserProfile } = useStore();
+  const { userProfile, customers, transactions, generalSettings, updateUserProfile, dataStatus } = useStore();
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [selectedAchievement, setSelectedAchievement] = useState<any | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<any | null>(null);
+  const hasMigratedGoalRef = useRef(false);
   
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Money Goal State
-  const [goalAmount, setGoalAmount] = useState<number>(() => {
-    const saved = localStorage.getItem('smartledger_money_goal');
-    return saved ? Math.max(1000, Number(saved)) : 1000000;
-  });
+  // Money Goal synced permanently in Firestore-backed userProfile.moneyGoal
+  const cloudGoal = userProfile?.moneyGoal && Number(userProfile.moneyGoal) > 0 ? Number(userProfile.moneyGoal) : null;
+  const legacySavedGoal = (() => {
+    try {
+      const saved = localStorage.getItem('smartledger_money_goal');
+      return saved && Number(saved) > 0 ? Math.max(1000, Number(saved)) : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const goalAmount = cloudGoal ?? legacySavedGoal ?? 1000000;
   const [isEditingGoal, setIsEditingGoal] = useState(false);
   const [tempGoalInput, setTempGoalInput] = useState(goalAmount.toString());
+
+  useEffect(() => {
+    if (dataStatus === 'success' && !hasMigratedGoalRef.current && !cloudGoal && legacySavedGoal) {
+      hasMigratedGoalRef.current = true;
+      updateUserProfile({ moneyGoal: legacySavedGoal });
+      try {
+        localStorage.removeItem('smartledger_money_goal');
+      } catch {}
+    }
+  }, [dataStatus, cloudGoal, legacySavedGoal, updateUserProfile]);
 
   // Financial calculations
   const totalCustomers = customers ? customers.length : 0;
   const activeCustomersList = customers ? customers.filter(c => transactions?.some(t => t.personName === c.name)) : [];
   const activeCustomers = activeCustomersList.length;
-  const totalReceived = transactions ? transactions.filter(t => t.type === 'received').reduce((sum, t) => sum + (Number(t.amount) || 0), 0) : 0;
-  const totalPending = transactions ? transactions.filter(t => t.type === 'pending' && (t.status === 'pending' || t.status === 'overdue' || (t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'closed'))).reduce((sum, t) => sum + (Number(t.amount) || 0), 0) : 0;
-  const totalPendingCreated = transactions ? transactions.filter(t => t.type === 'pending').reduce((sum, t) => sum + (Number(t.amount) || 0), 0) : 0;
-  const recoveredPayments = transactions ? transactions.filter(t => t.type === 'received' && t.purpose?.includes('Settled')).reduce((sum, t) => sum + (Number(t.amount) || 0), 0) : 0;
+  const totalReceived = transactions ? roundCurrency(transactions.filter(t => t.type === 'received').reduce((sum, t) => sum + (Number(t.amount) || 0), 0)) : 0;
+  const totalPending = transactions ? roundCurrency(transactions.filter(t => isActivePendingTransaction(t)).reduce((sum, t) => sum + (Number(t.amount) || 0), 0)) : 0;
+  const totalPendingCreated = transactions ? roundCurrency(transactions.filter(t => t.type === 'pending').reduce((sum, t) => sum + (Number(t.amount) || 0), 0)) : 0;
+  const recoveredPayments = transactions ? roundCurrency(transactions.filter(t => t.type === 'received' && t.purpose?.includes('Settled')).reduce((sum, t) => sum + (Number(t.amount) || 0), 0)) : 0;
 
   const collectionRate = (totalReceived + totalPending) > 0 ? Math.round((totalReceived / (totalReceived + totalPending)) * 100) : 0;
   const recoveryRate = totalPendingCreated > 0 ? Math.round((recoveredPayments / totalPendingCreated) * 100) : 0;
@@ -50,14 +69,16 @@ export default function Profile() {
   completedTransactions.forEach(t => {
       if (!t.date) return;
       const month = String(t.date).substring(0, 7);
-      monthlyIncomes[month] = (monthlyIncomes[month] || 0) + Number(t.amount);
+      monthlyIncomes[month] = roundCurrency((monthlyIncomes[month] || 0) + Number(t.amount));
   });
   const incomeValues = Object.values(monthlyIncomes);
   const avgMonthlyIncome = incomeValues.length > 0 ? Math.round(incomeValues.reduce((a, b) => a + b, 0) / incomeValues.length) : 0;
 
-  // Trend calculations (simplified: current month vs previous)
-  const currentMonth = new Date().toISOString().substring(0, 7);
-  const prevMonth = new Date(new Date().setMonth(new Date().getMonth() - 1)).toISOString().substring(0, 7);
+  // Trend calculations (current month vs previous)
+  const currentMonth = getLocalTodayString(generalSettings?.timezone).substring(0, 7);
+  const prevMonthDate = new Date();
+  prevMonthDate.setMonth(prevMonthDate.getMonth() - 1);
+  const prevMonth = prevMonthDate.toISOString().substring(0, 7);
   
   const getIncomeForMonth = (month: string) => completedTransactions.filter(t => t.date && String(t.date).startsWith(month)).reduce((sum, t) => sum + Number(t.amount), 0);
   const prevIncome = getIncomeForMonth(prevMonth);
@@ -65,21 +86,23 @@ export default function Profile() {
   const incomeTrend = prevIncome > 0 ? Math.round(((currIncome - prevIncome) / prevIncome) * 100) : 0;
 
   // Auto-calculated current savings from SmartLedger balance (Net = Received - Pending)
-  const currentSavings = Math.max(0, totalReceived - totalPending);
-  const remainingAmount = Math.max(0, goalAmount - currentSavings);
+  const currentSavings = Math.max(0, roundCurrency(totalReceived - totalPending));
+  const remainingAmount = Math.max(0, roundCurrency(goalAmount - currentSavings));
   const progressPercentage = goalAmount > 0 
     ? Math.min(100, Math.round((currentSavings / goalAmount) * 100)) 
     : 0;
 
   const handleSaveGoal = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const parsed = parseFloat(tempGoalInput.replace(/[^0-9.]/g, ''));
+    const parsed = roundCurrency(parseFloat(tempGoalInput.replace(/[^0-9.]/g, '')));
     if (isNaN(parsed) || parsed <= 0) {
       showToast("Please enter a valid goal amount!");
       return;
     }
-    setGoalAmount(parsed);
-    localStorage.setItem('smartledger_money_goal', String(parsed));
+    updateUserProfile({ moneyGoal: parsed, updatedAt: new Date().toISOString() });
+    try {
+      localStorage.removeItem('smartledger_money_goal');
+    } catch {}
     setIsEditingGoal(false);
     showToast(`Money goal updated to ₹${parsed.toLocaleString('en-IN')}!`);
   };

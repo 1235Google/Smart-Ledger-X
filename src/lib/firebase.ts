@@ -152,23 +152,29 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errCode = (error as any)?.code || 'unknown';
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): FirestoreErrorInfo {
   const errMsg = error instanceof Error ? error.message : String(error);
-  const currentUid = auth.currentUser?.uid || null;
-  const authStatus = auth.currentUser ? 'authenticated' : 'unauthenticated';
+  const currentUser = auth.currentUser;
 
-  const errInfo = {
-    currentUserId: currentUid,
-    firestorePath: path,
-    authStatus,
+  const errInfo: FirestoreErrorInfo = {
+    error: errMsg,
     operationType,
-    errorCode: errCode,
-    errorMessage: errMsg,
-    timestamp: new Date().toISOString()
+    path,
+    authInfo: {
+      userId: currentUser?.uid || null,
+      email: currentUser?.email || null,
+      emailVerified: currentUser?.emailVerified ?? null,
+      isAnonymous: currentUser?.isAnonymous ?? null,
+      tenantId: currentUser?.tenantId || null,
+      providerInfo: (currentUser?.providerData || []).map((provider: any) => ({
+        providerId: provider.providerId,
+        email: provider.email,
+      })),
+    },
   };
 
-  console.error('[Firestore Detailed Error]', JSON.stringify(errInfo, null, 2));
+  console.error('[Firestore Error]', JSON.stringify(errInfo));
+  return errInfo;
 }
 
 /**
@@ -229,10 +235,22 @@ export function formatAuthError(err: any): string {
 }
 
 /**
- * Connection check - safe non-throwing check
+ * Connection check - validates server reachability when online
  */
-export async function testConnection() {
-  console.log('[Firebase Connection] Firebase ready. Online status:', navigator.onLine);
+export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  try {
+    await getDocFromServer(doc(db, 'system', 'config'));
+    return true;
+  } catch (error: any) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.warn('[Firebase Connection] Client is offline or Firestore configuration unreachable.');
+      return false;
+    }
+    return true;
+  }
 }
 
 /**

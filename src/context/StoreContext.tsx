@@ -5,7 +5,27 @@ import { calculateProgress, ACHIEVEMENTS } from '../lib/achievements';
 import { DEFAULT_REMINDER_TEMPLATE } from '../lib/utils';
 import { auth, ensureAuthPersistence, waitForAuthReady, getValidIdToken, subscribeToTokenRefresh } from '../lib/firebase';
 import { onAuthStateChanged, User, signOut, setPersistence, browserLocalPersistence } from 'firebase/auth';
-import { subscribeToState, queueStateSync, migrateLocalDataToCloud, syncUserProfile, fetchUserState, setSyncStatus, saveTransactionToDatabase, mergeWithInFlightTransactions, registerInFlightTransaction, registerPermanentTransactionDeletion, persistStateToLocalStorage } from "../lib/cloudSync";
+import {
+  subscribeToState,
+  queueStateSync,
+  migrateLocalDataToCloud,
+  syncUserProfile,
+  fetchUserState,
+  setSyncStatus,
+  saveTransactionToDatabase,
+  saveTransactionsBatchToDatabase,
+  deleteTransactionPermanentlyFromDatabase,
+  upsertEntityToDatabase,
+  deleteEntityFromDatabase,
+  resetUserCloudData,
+  subscribeToCrossTabSync,
+  broadcastCrossTabSync,
+  mergeWithInFlightTransactions,
+  registerInFlightTransaction,
+  registerPermanentTransactionDeletion,
+  persistStateToLocalStorage,
+} from '../lib/cloudSync';
+import { calculateLedgerTotals, roundCurrency } from '../lib/financeMath';
 import { createNotification } from '../lib/notificationService';
 import { systemModeService } from '../lib/systemModeService';
 import { 
@@ -359,6 +379,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const isRemoteUpdateRef = React.useRef<boolean>(false);
   const [isDataLoaded, setIsDataLoaded] = useState(false);
   const activeUnsubscribeRef = useRef<(() => void) | null>(null);
+  const recentSubmitGuardRef = useRef<Map<string, number>>(new Map());
 
   // Manual or automatic refresh and retry helper
   const loadUserCloudData = useCallback(async (userId: string) => {
@@ -519,7 +540,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               setState((prev) => {
                 const safeTransactions = mergeWithInFlightTransactions(
                   newState.transactions || [],
-                  prev.transactions || []
+                  prev.transactions || [],
+                  user.uid
                 );
                 const base = { ...defaultState, ...prev, ...newState, transactions: safeTransactions };
                 const updatedProfile = {
@@ -566,7 +588,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         // Check if this device has a trusted remembered session.
         const remembered = getDeviceSession();
         if (remembered) {
-          console.log('[Auth] Firebase reported null, but device session is active. Maintaining logged-in state for:', remembered.email);
+          console.log('[Auth] Firebase reported null, but device session is active. Queuing offline/pending state for:', remembered.email);
           const syntheticUser = createSyntheticUser(remembered);
           setUser(syntheticUser);
           setCurrentUser(syntheticUser);
@@ -574,7 +596,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setAuthLoading(false);
           setIsAuthReady(true);
           touchDeviceSession();
-          setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+          setSyncStatus(navigator.onLine ? 'pending' : 'offline');
 
           try {
             const pinEnabled = state.securitySettings?.pinEnabled && Boolean(state.securitySettings?.pin);
@@ -622,7 +644,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setAuthLoading(false);
           setIsAuthReady(true);
           setIsLocked(false);
-          setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+          setSyncStatus(navigator.onLine ? 'offline' : 'offline');
           try {
             localStorage.removeItem('smartledger_authenticated');
             sessionStorage.removeItem('isUnlocked');
@@ -658,7 +680,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setIsAuthReady(true);
           setDataStatus('success');
           setIsLoading(false);
-          setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+          setSyncStatus(navigator.onLine ? 'pending' : 'offline');
         } else {
           setUser(null);
           setCurrentUser(null);
@@ -672,9 +694,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
     });
 
+    const unsubCrossTab = subscribeToCrossTabSync((msg) => {
+      if (!isSubscribed) return;
+      const activeUid = auth.currentUser?.uid || getDeviceSession()?.userId;
+      if (!activeUid || msg.userId !== activeUid) return;
+      if (msg.kind === 'data_reset') {
+        isRemoteUpdateRef.current = true;
+        setState(defaultState);
+        prevStateRef.current = defaultState;
+        return;
+      }
+      if (msg.kind === 'state_updated' && msg.state) {
+        isRemoteUpdateRef.current = true;
+        setState(msg.state);
+        prevStateRef.current = msg.state;
+      }
+    });
+
     return () => {
       console.log('[Auth] Cleaning up onAuthStateChanged and Firestore subscriptions');
       isSubscribed = false;
+      unsubCrossTab();
       unsubTokenRefresh();
       unsubscribe();
       if (activeUnsubscribeRef.current) {
@@ -692,11 +732,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       persistStateToLocalStorage(effectiveUid, state);
 
       if (isRemoteUpdateRef.current) {
-        // Prevent echo cycle from remote Firestore update or local cache hydration
+        // Prevent echo cycle from remote Firestore update or cross-tab hydration
         isRemoteUpdateRef.current = false;
       } else if (isAuthReady && isAuthenticated && effectiveUid) {
-        // Enqueue remote Firestore sync
+        // Enqueue remote Firestore sync and notify sibling browser tabs
         queueStateSync(effectiveUid, state);
+        broadcastCrossTabSync(effectiveUid, 'state_updated', { state });
       }
       prevStateRef.current = state;
     }
@@ -1274,11 +1315,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const addGeneratedReport = (report: Omit<GeneratedReport, 'id'>) => {
-    const newReport = { ...report, id: Date.now().toString() } as GeneratedReport;
+    const nowIso = new Date().toISOString();
+    const newReport: GeneratedReport = {
+      ...report,
+      id: crypto.randomUUID(),
+      updatedAt: nowIso,
+      version: 1,
+    };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       generatedReports: [newReport, ...(prev.generatedReports || [])]
     }));
+    upsertEntityToDatabase(effectiveUid, 'generatedReports', newReport).catch(() => {});
     createNotification({
       title: 'Monthly Report Generated',
       message: `Generated report for ${report.month || 'selected period'}`,
@@ -1288,48 +1337,78 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteGeneratedReport = (id: string) => {
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       generatedReports: (prev.generatedReports || []).filter(report => report.id !== id)
     }));
+    deleteEntityFromDatabase(effectiveUid, 'generatedReports', id).catch(() => {});
   };
 
   const setStartingBalance = (amount: number) => {
-    setState(prev => ({ ...prev, startingBalance: amount, isSetupComplete: true }));
+    setState(prev => ({ ...prev, startingBalance: roundCurrency(Number(amount) || 0), isSetupComplete: true }));
   };
 
   const addCustomer = (customer: Omit<Customer, 'id' | 'createdAt'>) => {
+    const nowIso = new Date().toISOString();
     const newCustomer: Customer = {
       ...customer,
       id: crypto.randomUUID(),
-      createdAt: new Date().toISOString()
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      version: 1,
     };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, customers: [...(prev.customers || []), newCustomer] }));
+    upsertEntityToDatabase(effectiveUid, 'customers', newCustomer).catch(() => {});
   };
 
   const updateCustomer = (id: string, customer: Partial<Omit<Customer, 'id' | 'createdAt'>>) => {
-    setState(prev => ({
-      ...prev,
-      customers: (prev.customers || []).map(c => c.id === id ? { ...c, ...customer } : c)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: Customer | null = null;
+      const updated = (prev.customers || []).map(c => {
+        if (c.id !== id) return c;
+        modified = { ...c, ...customer, updatedAt: nowIso, version: (c.version || 1) + 1 };
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'customers', modified).catch(() => {});
+      return { ...prev, customers: updated };
+    });
   };
 
   const deleteCustomer = (id: string) => {
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       customers: (prev.customers || []).filter(c => c.id !== id)
     }));
+    deleteEntityFromDatabase(effectiveUid, 'customers', id).catch(() => {});
   };
 
   const addReceivedMoney = (entry: Omit<ReceivedMoney, 'id' | 'type'>) => {
     if (!ensureWritable()) return;
+    const roundedAmt = roundCurrency(Number(entry.amount) || 0);
+    if (roundedAmt <= 0) return;
+
+    const dedupKey = `received:${(entry.personName || '').trim().toLowerCase()}:${roundedAmt}:${entry.date}`;
+    const lastSubmit = recentSubmitGuardRef.current.get(dedupKey);
+    if (lastSubmit && Date.now() - lastSubmit < 1500) {
+      return;
+    }
+    recentSubmitGuardRef.current.set(dedupKey, Date.now());
+
     const nowIso = new Date().toISOString();
     const newTx: ReceivedMoney = {
       ...entry,
+      amount: roundedAmt,
       id: crypto.randomUUID(),
       type: 'received',
       createdAt: nowIso,
       updatedAt: nowIso,
+      version: 1,
+      idempotencyKey: dedupKey,
     };
     registerInFlightTransaction(newTx, false);
     const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
@@ -1343,13 +1422,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
     createNotification({
       title: 'Income Added',
-      message: `Received ₹${Number(entry.amount).toLocaleString()} from ${entry.personName}`,
+      message: `Received ₹${roundedAmt.toLocaleString()} from ${entry.personName}`,
       type: 'ledger_income_added',
       referenceId: newTx.id
     });
     createNotification({
       title: 'New Transaction Added',
-      message: `Added income entry of ₹${Number(entry.amount).toLocaleString()}`,
+      message: `Added income entry of ₹${roundedAmt.toLocaleString()}`,
       type: 'ledger_transaction_added',
       referenceId: newTx.id
     });
@@ -1365,7 +1444,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
 
     const trimmedPerson = (entry.personName || '').trim();
-    const numericAmount = Number(entry.amount);
+    const numericAmount = roundCurrency(Number(entry.amount));
     if (!trimmedPerson) {
       throw new Error('Debtor / Person name is required.');
     }
@@ -1375,6 +1454,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!entry.dueDate) {
       throw new Error('Due date is required.');
     }
+
+    const dedupKey = `pending:${trimmedPerson.toLowerCase()}:${numericAmount}:${entry.dueDate}`;
+    const lastSubmit = recentSubmitGuardRef.current.get(dedupKey);
+    if (lastSubmit && Date.now() - lastSubmit < 1500) {
+      const existing = state.transactions.find(
+        (t): t is PendingMoney => t.type === 'pending' && t.idempotencyKey === dedupKey
+      );
+      if (existing) return existing;
+    }
+    recentSubmitGuardRef.current.set(dedupKey, Date.now());
 
     const nowIso = new Date().toISOString();
     const newTx: PendingMoney = {
@@ -1389,6 +1478,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       nextReminderDate: entry.dueDate || nowIso.split('T')[0],
       createdAt: nowIso,
       updatedAt: nowIso,
+      version: 1,
+      idempotencyKey: dedupKey,
     };
 
     // Register in-flight BEFORE updating state so no concurrent snapshot listener can overwrite it
@@ -1408,10 +1499,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return nextState;
     });
 
-    // Wait for permanent database confirmation (Firestore + Supabase + LocalStorage)
+    // Wait for permanent database confirmation (Firestore + Outbox + LocalStorage)
     const saveResult = await saveTransactionToDatabase(effectiveUid, newTx, nextStateSnapshot);
     if (!saveResult.success) {
-      // Roll back optimistic state on hard database rejection so UI stays truthful and form keeps user's input
+      // If queued offline, saveResult.success is true; only throw on hard validation/system errors
       setState(prev => {
         const rolledBack: AppState = {
           ...prev,
@@ -1425,7 +1516,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     createNotification({
       title: 'Pending Payment Created',
-      message: `Pending payment of ₹${Number(newTx.amount).toLocaleString()} created for ${newTx.personName}`,
+      message: `Pending payment of ₹${numericAmount.toLocaleString()} created for ${newTx.personName}`,
       type: 'pending_created',
       referenceId: newTx.id
     });
@@ -1443,7 +1534,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const updated: PendingMoney = {
             ...t,
             reminderStatus: t.reminderStatus === 'active' ? 'paused' : 'active',
-            updatedAt: nowIso
+            updatedAt: nowIso,
+            version: (t.version || 1) + 1,
           };
           modifiedTx = updated;
           registerInFlightTransaction(updated, false);
@@ -1470,7 +1562,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const updated: PendingMoney = {
             ...t,
             reminderFrequency: frequency,
-            updatedAt: nowIso
+            updatedAt: nowIso,
+            version: (t.version || 1) + 1,
           };
           modifiedTx = updated;
           registerInFlightTransaction(updated, false);
@@ -1497,7 +1590,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const updated: PendingMoney = {
             ...t,
             nextReminderDate: calculateNextDate(t.nextReminderDate, t.reminderFrequency),
-            updatedAt: nowIso
+            updatedAt: nowIso,
+            version: (t.version || 1) + 1,
           };
           modifiedTx = updated;
           registerInFlightTransaction(updated, false);
@@ -1522,20 +1616,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     setState(prev => {
       const tx = prev.transactions.find(t => t.id === id);
-      if (!tx || tx.type !== 'pending') return prev;
+      if (!tx || tx.type !== 'pending' || tx.status === 'completed') return prev;
       targetTx = tx;
 
-      const updatedTx: PendingMoney = { ...tx, status: 'completed', updatedAt: nowIso };
+      const updatedTx: PendingMoney = {
+        ...tx,
+        status: 'completed',
+        updatedAt: nowIso,
+        version: (tx.version || 1) + 1,
+      };
       
+      const settledAmount = roundCurrency(Number(tx.amount) || 0);
       const newReceived: ReceivedMoney = {
         id: crypto.randomUUID(),
         type: 'received',
         personName: tx.personName,
-        amount: tx.amount,
+        amount: settledAmount,
         date: nowIso.split('T')[0],
         purpose: `Settled: ${tx.reason}`,
         createdAt: nowIso,
         updatedAt: nowIso,
+        version: 1,
+        idempotencyKey: `settle:${tx.id}`,
       };
 
       registerInFlightTransaction(updatedTx, false);
@@ -1550,8 +1652,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       };
 
       persistStateToLocalStorage(effectiveUid, nextState);
-      saveTransactionToDatabase(effectiveUid, updatedTx, nextState).catch(() => {});
-      saveTransactionToDatabase(effectiveUid, newReceived, nextState).catch(() => {});
+      // Atomic paired batch write ensures both status settlement and received inflow commit together
+      saveTransactionsBatchToDatabase(effectiveUid, [updatedTx, newReceived], nextState).catch(() => {});
 
       return nextState;
     });
@@ -1580,6 +1682,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             deletedBy: currentUser?.uid || 'local_user',
             purgeAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
             updatedAt: nowIso,
+            version: (t.version || 1) + 1,
           } as Transaction;
           deletedTx = softDeleted;
           registerInFlightTransaction(softDeleted, false);
@@ -1611,7 +1714,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const updatedTxs = prev.transactions.map(t => {
         if (t.id === id) {
           const { deleted, deletedAt, deletedBy, purgeAfter, ...rest } = t;
-          const restored = { ...rest, updatedAt: nowIso } as Transaction;
+          const restored = { ...rest, updatedAt: nowIso, version: (t.version || 1) + 1 } as Transaction;
           restoredTx = restored;
           registerInFlightTransaction(restored, false);
           return restored;
@@ -1630,7 +1733,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const permanentDeleteTransaction = (id: string) => {
     if (!ensureWritable()) return;
     const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
-    registerPermanentTransactionDeletion(id);
+    registerPermanentTransactionDeletion(id, effectiveUid);
     setState(prev => {
       const nextState: AppState = {
         ...prev,
@@ -1639,6 +1742,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       persistStateToLocalStorage(effectiveUid, nextState);
       return nextState;
     });
+    deleteTransactionPermanentlyFromDatabase(effectiveUid, id).catch(() => {});
   };
 
   const updateTransaction = (id: string, updated: Partial<Transaction>) => {
@@ -1649,7 +1753,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let modifiedTx: Transaction | null = null;
       const updatedTxs = prev.transactions.map(t => {
         if (t.id === id) {
-          const merged = { ...t, ...updated, updatedAt: nowIso } as Transaction;
+          const merged = {
+            ...t,
+            ...updated,
+            ...(updated.amount !== undefined ? { amount: roundCurrency(Number(updated.amount) || 0) } : {}),
+            updatedAt: nowIso,
+            version: (t.version || 1) + 1,
+          } as Transaction;
           modifiedTx = merged;
           registerInFlightTransaction(merged, false);
           return merged;
@@ -1677,7 +1787,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const direction: GullakDirection = entry.direction || getGullakEntryDirection(entry);
     const operation: GullakOperation = (entry.operation as GullakOperation) || (direction === 'credit' ? 'allocation' : 'withdrawal');
     const type = entry.type || 'savings';
-    const amount = Math.abs(rawAmt);
+    const amount = roundCurrency(Math.abs(rawAmt));
+    const nowIso = new Date().toISOString();
+
+    const dedupKey = `gullak:${direction}:${amount}:${entry.date}:${entry.note || ''}`;
+    const lastSubmit = recentSubmitGuardRef.current.get(dedupKey);
+    if (lastSubmit && Date.now() - lastSubmit < 1200) {
+      return;
+    }
+    recentSubmitGuardRef.current.set(dedupKey, Date.now());
 
     const newEntry: GullakEntry = {
       ...entry,
@@ -1686,138 +1804,250 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       operation,
       type,
       id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      version: 1,
     };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, gullakEntries: [newEntry, ...(prev.gullakEntries || [])] }));
+    upsertEntityToDatabase(effectiveUid, 'gullakEntries', newEntry).catch(() => {});
   };
 
   const updateGullakEntry = (id: string, entry: Partial<Omit<GullakEntry, 'id' | 'createdAt' | 'updatedAt'>>) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      gullakEntries: (prev.gullakEntries || []).map(e => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: GullakEntry | null = null;
+      const updated = (prev.gullakEntries || []).map(e => {
         if (e.id !== id) return e;
         const merged = { ...e, ...entry };
         const rawAmt = Number(merged.amount) || 0;
         const direction: GullakDirection = merged.direction || getGullakEntryDirection(merged);
         const operation: GullakOperation = (merged.operation as GullakOperation) || (direction === 'credit' ? 'allocation' : 'withdrawal');
         const type = merged.type || 'savings';
-        const amount = Math.abs(rawAmt);
+        const amount = roundCurrency(Math.abs(rawAmt));
 
-        return {
+        modified = {
           ...merged,
           amount,
           direction,
           operation,
           type,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
+          version: (e.version || 1) + 1,
         };
-      })
-    }));
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'gullakEntries', modified).catch(() => {});
+      return { ...prev, gullakEntries: updated };
+    });
   };
 
   const deleteGullakEntry = (id: string) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      gullakEntries: (prev.gullakEntries || []).map(e => e.id === id ? {
-        ...e,
-        deleted: true,
-        deletedAt: new Date().toISOString(),
-        deletedBy: currentUser?.uid || 'local_user',
-        purgeAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
-      } : e)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: GullakEntry | null = null;
+      const updated = (prev.gullakEntries || []).map(e => {
+        if (e.id !== id) return e;
+        modified = {
+          ...e,
+          deleted: true,
+          deletedAt: nowIso,
+          deletedBy: currentUser?.uid || 'local_user',
+          purgeAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+          updatedAt: nowIso,
+          version: (e.version || 1) + 1,
+        };
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'gullakEntries', modified).catch(() => {});
+      return { ...prev, gullakEntries: updated };
+    });
   };
 
   const restoreGullakEntry = (id: string) => {
     if (!ensureWritable()) return;
-    setState(prev => ({
-      ...prev,
-      gullakEntries: (prev.gullakEntries || []).map(e => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: GullakEntry | null = null;
+      const updated = (prev.gullakEntries || []).map(e => {
         if (e.id === id) {
           const { deleted, deletedAt, deletedBy, purgeAfter, ...rest } = e;
-          return rest as GullakEntry;
+          modified = {
+            ...(rest as GullakEntry),
+            updatedAt: nowIso,
+            version: (e.version || 1) + 1,
+          };
+          return modified;
         }
         return e;
-      })
-    }));
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'gullakEntries', modified).catch(() => {});
+      return { ...prev, gullakEntries: updated };
+    });
   };
 
   const permanentDeleteGullakEntry = (id: string) => {
     if (!ensureWritable()) return;
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       gullakEntries: (prev.gullakEntries || []).filter(e => e.id !== id)
     }));
+    deleteEntityFromDatabase(effectiveUid, 'gullakEntries', id).catch(() => {});
   };
 
   const addSavingsGoal = (goal: Omit<SavingsGoal, 'id' | 'createdAt'>) => {
+    const nowIso = new Date().toISOString();
     const newGoal: SavingsGoal = {
       ...goal,
+      targetAmount: roundCurrency(Number(goal.targetAmount) || 0),
+      savedAmount: roundCurrency(Number(goal.savedAmount) || 0),
       id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      version: 1,
     };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, savingsGoals: [...(prev.savingsGoals || []), newGoal] }));
+    upsertEntityToDatabase(effectiveUid, 'savingsGoals', newGoal).catch(() => {});
   };
 
   const updateSavingsGoal = (id: string, goal: Partial<Omit<SavingsGoal, 'id' | 'createdAt'>>) => {
-    setState(prev => ({
-      ...prev,
-      savingsGoals: (prev.savingsGoals || []).map(g => g.id === id ? { ...g, ...goal } : g)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: SavingsGoal | null = null;
+      const updated = (prev.savingsGoals || []).map(g => {
+        if (g.id !== id) return g;
+        modified = {
+          ...g,
+          ...goal,
+          ...(goal.targetAmount !== undefined ? { targetAmount: roundCurrency(Number(goal.targetAmount) || 0) } : {}),
+          ...(goal.savedAmount !== undefined ? { savedAmount: roundCurrency(Number(goal.savedAmount) || 0) } : {}),
+          updatedAt: nowIso,
+          version: (g.version || 1) + 1,
+        };
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'savingsGoals', modified).catch(() => {});
+      return { ...prev, savingsGoals: updated };
+    });
   };
 
   const deleteSavingsGoal = (id: string) => {
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       savingsGoals: (prev.savingsGoals || []).filter(g => g.id !== id)
     }));
+    deleteEntityFromDatabase(effectiveUid, 'savingsGoals', id).catch(() => {});
   };
 
   const addSecurityLog = (log: Omit<SecurityLog, 'id'>) => {
     const newLog: SecurityLog = { ...log, id: crypto.randomUUID() };
-    setState(prev => ({ ...prev, securityLogs: [newLog, ...(prev.securityLogs || [])] }));
+    setState(prev => ({ ...prev, securityLogs: [newLog, ...(prev.securityLogs || [])].slice(0, 50) }));
   };
 
   const addAutomationRule = (rule: Omit<AutomationRule, 'id'>) => {
-    const newRule: AutomationRule = { ...rule, id: crypto.randomUUID() };
+    const nowIso = new Date().toISOString();
+    const newRule: AutomationRule = {
+      ...rule,
+      id: crypto.randomUUID(),
+      updatedAt: nowIso,
+      version: 1,
+    };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, automationRules: [...(prev.automationRules || []), newRule] }));
+    upsertEntityToDatabase(effectiveUid, 'automationRules', newRule).catch(() => {});
   };
 
   const updateAutomationRule = (id: string, rule: Partial<Omit<AutomationRule, 'id'>>) => {
-    setState(prev => ({
-        ...prev,
-        automationRules: (prev.automationRules || []).map(r => r.id === id ? { ...r, ...rule } : r)
-    }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: AutomationRule | null = null;
+      const updated = (prev.automationRules || []).map(r => {
+        if (r.id !== id) return r;
+        modified = { ...r, ...rule, updatedAt: nowIso, version: (r.version || 1) + 1 };
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'automationRules', modified).catch(() => {});
+      return { ...prev, automationRules: updated };
+    });
   };
 
   const deleteAutomationRule = (id: string) => {
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, automationRules: (prev.automationRules || []).filter(r => r.id !== id) }));
+    deleteEntityFromDatabase(effectiveUid, 'automationRules', id).catch(() => {});
   };
 
   const addInvestment = (investment: Omit<Investment, 'id'>) => {
-    const newInv: Investment = { ...investment, id: crypto.randomUUID() };
+    const nowIso = new Date().toISOString();
+    const newInv: Investment = {
+      ...investment,
+      investedAmount: roundCurrency(Number(investment.investedAmount) || 0),
+      currentValue: roundCurrency(Number(investment.currentValue) || 0),
+      id: crypto.randomUUID(),
+      updatedAt: nowIso,
+      version: 1,
+    };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({ ...prev, investments: [...(prev.investments || []), newInv] }));
+    upsertEntityToDatabase(effectiveUid, 'investments', newInv).catch(() => {});
   };
 
   const updateInvestment = (id: string, investment: Partial<Omit<Investment, 'id'>>) => {
-      setState(prev => ({
-          ...prev,
-          investments: (prev.investments || []).map(i => i.id === id ? { ...i, ...investment } : i)
-      }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => {
+      let modified: Investment | null = null;
+      const updated = (prev.investments || []).map(i => {
+        if (i.id !== id) return i;
+        modified = {
+          ...i,
+          ...investment,
+          ...(investment.investedAmount !== undefined ? { investedAmount: roundCurrency(Number(investment.investedAmount) || 0) } : {}),
+          ...(investment.currentValue !== undefined ? { currentValue: roundCurrency(Number(investment.currentValue) || 0) } : {}),
+          updatedAt: nowIso,
+          version: (i.version || 1) + 1,
+        };
+        return modified;
+      });
+      if (modified) upsertEntityToDatabase(effectiveUid, 'investments', modified).catch(() => {});
+      return { ...prev, investments: updated };
+    });
   };
 
   const deleteInvestment = (id: string) => {
-      setState(prev => ({ ...prev, investments: (prev.investments || []).filter(i => i.id !== id) }));
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    setState(prev => ({ ...prev, investments: (prev.investments || []).filter(i => i.id !== id) }));
+    deleteEntityFromDatabase(effectiveUid, 'investments', id).catch(() => {});
   };
 
   const updateFinanceHabit = (habit: FinanceHabit) => {
-      setState(prev => ({
-          ...prev,
-          financeHabits: (prev.financeHabits || []).map(h => h.id === habit.id ? habit : h)
-      }));
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
+    const updatedHabit: FinanceHabit = {
+      ...habit,
+      updatedAt: nowIso,
+      version: (habit.version || 1) + 1,
+    };
+    setState(prev => {
+      const exists = (prev.financeHabits || []).some(h => h.id === habit.id);
+      return {
+        ...prev,
+        financeHabits: exists
+          ? (prev.financeHabits || []).map(h => h.id === habit.id ? updatedHabit : h)
+          : [...(prev.financeHabits || []), updatedHabit]
+      };
+    });
+    upsertEntityToDatabase(effectiveUid, 'financeHabits', updatedHabit).catch(() => {});
   };
 
   const updateGullakSettings = (settings: Partial<GullakSettings>) => {
@@ -1828,14 +2058,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const addReminderHistoryLog = (log: Omit<ReminderHistoryLog, 'id'>) => {
+    const nowIso = new Date().toISOString();
     const newLog: ReminderHistoryLog = {
       ...log,
-      id: crypto.randomUUID()
+      id: crypto.randomUUID(),
+      updatedAt: nowIso,
+      version: 1,
     };
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
       reminderHistory: [newLog, ...(prev.reminderHistory || [])]
     }));
+    upsertEntityToDatabase(effectiveUid, 'reminderHistory', newLog).catch(() => {});
     createNotification({
       title: 'Reminder Sent Successfully',
       message: `Payment reminder sent to ${log.customerName || 'recipient'}`,
@@ -1852,10 +2087,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const updateUserProfile = (profile: Partial<UserProfile>) => {
+    const nowIso = new Date().toISOString();
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(prev => ({
       ...prev,
-      userProfile: { ...(prev.userProfile || defaultState.userProfile!), ...profile }
+      userProfile: { ...(prev.userProfile || defaultState.userProfile!), ...profile, updatedAt: nowIso }
     }));
+    if (auth.currentUser && (!effectiveUid || auth.currentUser.uid === effectiveUid)) {
+      syncUserProfile(auth.currentUser, profile).catch(() => {});
+    }
     createNotification({
       title: 'Profile Updated Successfully',
       message: 'Your profile information has been updated',
@@ -1887,9 +2127,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   };
 
   const resetData = () => {
+    const effectiveUid = currentUser?.uid || auth.currentUser?.uid || getDeviceSession()?.userId;
     setState(defaultState);
+    prevStateRef.current = defaultState;
     try {
       localStorage.removeItem('smart-ledger-data');
+      if (effectiveUid) {
+        localStorage.removeItem(`smart-ledger-cache-${effectiveUid}`);
+        broadcastCrossTabSync(effectiveUid, 'data_reset');
+        resetUserCloudData(effectiveUid).catch(() => {});
+      }
     } catch (e) {
       console.error("[StoreContext] Error clearing storage key:", e);
     }
@@ -1904,16 +2151,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
-  const receivedTransactions = state.transactions.filter((t): t is ReceivedMoney => t.type === 'received' && !t.deleted);
-  const sentTransactions = state.transactions.filter((t): t is SentMoney => t.type === 'sent' && !t.deleted);
-  const activePendingTransactions = state.transactions.filter((t): t is PendingMoney => 
-    t.type === 'pending' && !t.deleted && (t.status === 'pending' || t.status === 'overdue' || (t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'closed'))
-  );
-
-  const totalReceived = receivedTransactions.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
-  const totalSent = sentTransactions.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
-  const totalPending = activePendingTransactions.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
-  const currentBalance = (Number(state.startingBalance) || 0) + totalReceived - totalSent;
+  const {
+    totalReceived,
+    totalSent,
+    totalPending,
+    currentBalance,
+  } = calculateLedgerTotals(state.transactions, state.startingBalance, state.generalSettings?.timezone);
 
   return (
     <StoreContext.Provider value={{

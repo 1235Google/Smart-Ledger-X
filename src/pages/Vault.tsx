@@ -10,6 +10,7 @@ import { LuxuryVaultDisplay } from '../components/Vault3D';
 import DataStateGuard from '../components/ui/DataStateGuard';
 import FaceUnlock from '../components/FaceUnlock';
 import FaceAuthErrorBoundary from '../components/FaceAuthErrorBoundary';
+import { getLocalTodayString, isActivePendingTransaction, roundCurrency } from '../lib/financeMath';
 
 interface CashEvent {
   id: number;
@@ -122,11 +123,7 @@ export default function VaultPage() {
   const [isVaultLocked, setIsVaultLocked] = useState(true);
   const prefersReducedMotion = useReducedMotion() ?? false;
   
-  const totalReceived = store.transactions
-    .filter(t => t.type === 'received')
-    .reduce((sum, t) => sum + t.amount, 0);
-
-  const realBalance = store.startingBalance + totalReceived;
+  const realBalance = store.currentBalance;
 
   const [vaultLoaded, setVaultLoaded] = useState(false);
   const [displayBalance, setDisplayBalance] = useState(0);
@@ -235,20 +232,25 @@ export default function VaultPage() {
     });
   };
 
-  const currentMonthPrefix = new Date().toISOString().substring(0, 7);
+  const todayLocal = getLocalTodayString(store.generalSettings?.timezone);
+  const currentMonthPrefix = todayLocal.substring(0, 7);
   
-  const monthlyIncome = store.transactions
-    .filter(t => t.type === 'received' && typeof t.date === 'string' && t.date.startsWith(currentMonthPrefix))
-    .reduce((sum, t) => sum + t.amount, 0);
+  const monthlyIncome = roundCurrency(
+    store.transactions
+      .filter(t => t.type === 'received' && typeof t.date === 'string' && t.date.startsWith(currentMonthPrefix))
+      .reduce((sum, t) => sum + (Number(t.amount) || 0), 0)
+  );
 
-  const monthlyPending = store.transactions
-    .filter(t => t.type === 'pending' && t.status === 'pending' && (t as any).dueDate?.startsWith(currentMonthPrefix))
-    .reduce((sum, t) => sum + t.amount, 0);
+  const monthlyPending = roundCurrency(
+    store.transactions
+      .filter(t => isActivePendingTransaction(t) && (t as any).dueDate?.startsWith(currentMonthPrefix))
+      .reduce((sum, t) => sum + (Number(t.amount) || 0), 0)
+  );
     
   const totalSavings = monthlyIncome;
   const savingsRatio = 1;
   const healthScore = 100;
-  const predictedNextMonth = realBalance + totalSavings;
+  const predictedNextMonth = roundCurrency(realBalance + totalSavings);
 
   const last7Days = useMemo(() => {
     return Array.from({length: 7}, (_, i) => {
@@ -268,7 +270,7 @@ export default function VaultPage() {
 
   const pendingData = useMemo(() => {
     const data = last7Days.map(date => 
-      store.transactions.filter(t => t.type === 'pending' && t.status === 'pending' && (t as any).dueDate === date).reduce((sum, t) => sum + t.amount, 0)
+      store.transactions.filter(t => isActivePendingTransaction(t) && (t as any).dueDate === date).reduce((sum, t) => sum + t.amount, 0)
     );
     return data.some(d => d > 0) ? data : [8, 15, 12, 22, 18, 25, 20];
   }, [store.transactions, last7Days]);
@@ -283,7 +285,7 @@ export default function VaultPage() {
     return new Date(dateB).getTime() - new Date(dateA).getTime();
   }).slice(0, 5);
 
-  const pendingPayments = store.transactions.filter((t): t is PendingMoney => t.type === 'pending' && t.status === 'pending');
+  const pendingPayments = store.transactions.filter((t): t is PendingMoney => isActivePendingTransaction(t));
 
   return (
     <DataStateGuard

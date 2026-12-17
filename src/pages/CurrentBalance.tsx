@@ -9,6 +9,7 @@ import EnterpriseCard from '../components/ui/EnterpriseCard';
 import CountUp from '../components/ui/CountUp';
 import AnimatedButton from '../components/ui/AnimatedButton';
 import DataStateGuard from '../components/ui/DataStateGuard';
+import { getLocalTodayString, isActivePendingTransaction, roundCurrency } from '../lib/financeMath';
 
 export default function CurrentBalance() {
   const { 
@@ -39,7 +40,7 @@ export default function CurrentBalance() {
     let oc = 0;
     const receivedPeople = new Set<string>();
     const pendingPeople = new Set<string>();
-    const today = new Date().toISOString().split('T')[0];
+    const today = getLocalTodayString(generalSettings?.timezone);
 
     (transactions || []).forEach(tx => {
       const amt = Number(tx.amount) || 0;
@@ -49,31 +50,28 @@ export default function CurrentBalance() {
         if (tx.personName?.trim()) {
           receivedPeople.add(tx.personName.trim().toLowerCase());
         }
-      } else if (
-        tx.type === 'pending' &&
-        (tx.status === 'pending' || tx.status === 'overdue' || (tx.status !== 'completed' && tx.status !== 'cancelled' && tx.status !== 'closed'))
-      ) {
+      } else if (isActivePendingTransaction(tx)) {
         tp += amt;
         pc += 1;
         if (tx.personName?.trim()) {
           pendingPeople.add(tx.personName.trim().toLowerCase());
         }
-        if (tx.dueDate && tx.dueDate < today) {
+        if ((tx.dueDate && tx.dueDate < today) || tx.status === 'overdue') {
           oc += 1;
         }
       }
     });
 
     return {
-      totalReceived: tr,
-      totalPending: tp,
+      totalReceived: roundCurrency(tr),
+      totalPending: roundCurrency(tp),
       pendingCount: pc,
       receivedCount: rc,
       receivedPeopleCount: receivedPeople.size,
       pendingPeopleCount: pendingPeople.size,
       overduePendingCount: oc
     };
-  }, [transactions]);
+  }, [transactions, generalSettings?.timezone]);
 
   const recentTransactions = useMemo(() => {
     return [...transactions].sort((a, b) => {

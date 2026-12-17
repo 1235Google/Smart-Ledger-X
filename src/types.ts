@@ -10,6 +10,8 @@ export interface ReceivedMoney {
   invoiceNumber?: string;
   createdAt?: string;
   updatedAt?: string;
+  version?: number;
+  idempotencyKey?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -26,6 +28,8 @@ export interface SentMoney {
   invoiceNumber?: string;
   createdAt?: string;
   updatedAt?: string;
+  version?: number;
+  idempotencyKey?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -57,6 +61,8 @@ export interface PendingMoney {
   customReminderMessage?: string;
   createdAt?: string;
   updatedAt?: string;
+  version?: number;
+  idempotencyKey?: string;
   deleted?: boolean;
   deletedAt?: string;
   deletedBy?: string;
@@ -194,6 +200,8 @@ export interface GeneratedReport extends EmailHistoryLog {
   pdfUrl?: string;
   aiSummary?: string;
   downloadCount?: number;
+  updatedAt?: string;
+  version?: number;
 }
 
 export interface GeneralSettings {
@@ -256,6 +264,10 @@ export interface SavingsGoal {
   savedAmount: number;
   deadline: string;
   createdAt: string;
+  updatedAt?: string;
+  version?: number;
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 export interface SecurityLog {
@@ -273,6 +285,10 @@ export interface AutomationRule {
   triggerValue: number;
   action: 'move_to_savings' | 'send_warning' | 'send_reminder';
   actionTarget: string;
+  updatedAt?: string;
+  version?: number;
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 export interface Investment {
@@ -282,6 +298,10 @@ export interface Investment {
   currentValue: number;
   investedAmount: number;
   growthPercentage: number;
+  updatedAt?: string;
+  version?: number;
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 export interface FinanceHabit {
@@ -290,6 +310,8 @@ export interface FinanceHabit {
   streak: number;
   lastTrackedDate: string;
   totalTrackedDays: number;
+  updatedAt?: string;
+  version?: number;
 }
 
 export type GullakDirection = 'credit' | 'debit';
@@ -308,6 +330,7 @@ export interface GullakEntry {
   receiptImage?: string;
   createdAt: string;
   updatedAt: string;
+  version?: number;
   type?: GullakType;
   operation?: GullakOperation;
   direction?: GullakDirection;
@@ -334,6 +357,10 @@ export interface Customer {
   email?: string;
   photoUrl?: string;
   createdAt: string;
+  updatedAt?: string;
+  version?: number;
+  deleted?: boolean;
+  deletedAt?: string;
 }
 
 export interface ReminderHistoryLog {
@@ -345,6 +372,8 @@ export interface ReminderHistoryLog {
   sentVia: 'WhatsApp' | 'Email' | 'Manual';
   reminderCount: number;
   nextReminderDate: string | null;
+  updatedAt?: string;
+  version?: number;
 }
 
 export interface ReminderDetails {
@@ -490,6 +519,8 @@ export interface UserProfile {
   verifiedPhone: boolean;
   lastLogin: string;
   activeDevice: string;
+  moneyGoal?: number;
+  updatedAt?: string;
 }
 
 export type NotificationType =

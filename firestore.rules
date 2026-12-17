@@ -174,6 +174,73 @@ service cloud.firestore {
         (!('timestamp' in data) || (data.timestamp is string && data.timestamp.size() <= 60));
     }
 
+    function isValidGullakEntry(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('amount' in data) || (data.amount is number && data.amount >= 0 && data.amount <= 1000000000)) &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 40)) &&
+        (!('date' in data) || (data.date is string && data.date.size() <= 60)) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 2000)) &&
+        (!('receiptImage' in data) || data.receiptImage == null || (data.receiptImage is string && data.receiptImage.size() <= 900000));
+    }
+
+    function isValidSavingsGoal(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('targetAmount' in data) || (data.targetAmount is number && data.targetAmount >= 0 && data.targetAmount <= 1000000000)) &&
+        (!('savedAmount' in data) || (data.savedAmount is number && data.savedAmount >= 0 && data.savedAmount <= 1000000000)) &&
+        (!('deadline' in data) || data.deadline == null || (data.deadline is string && data.deadline.size() <= 60));
+    }
+
+    function isValidCustomer(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 40)) &&
+        (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 150)) &&
+        (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 2000));
+    }
+
+    function isValidInvestment(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 40)) &&
+        (!('investedAmount' in data) || (data.investedAmount is number && data.investedAmount >= 0)) &&
+        (!('currentValue' in data) || (data.currentValue is number && data.currentValue >= 0));
+    }
+
+    function isValidGeneratedReport(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('month' in data) || (data.month is string && data.month.size() <= 60)) &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200)) &&
+        (!('status' in data) || (data.status is string && data.status.size() <= 40));
+    }
+
+    function isValidAutomationRule(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('enabled' in data) || (data.enabled is bool));
+    }
+
+    function isValidFinanceHabit(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('title' in data) || (data.title is string && data.title.size() <= 150)) &&
+        (!('active' in data) || (data.active is bool));
+    }
+
+    function isValidReminderHistoryLog(data) {
+      return data is map &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 128)) &&
+        (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 150)) &&
+        (!('message' in data) || (data.message is string && data.message.size() <= 2000));
+    }
+
     // =========================================================================
     // DEFAULT DENY CATCH-ALL (FIRST PILLAR)
     // =========================================================================
@@ -203,8 +270,8 @@ service cloud.firestore {
     }
 
     match /scheduled_job_runs/{runId} {
-      allow read, list: if true;
-      allow write: if isOwner('system_admin') || isOwner('system_cron') || isSignedIn();
+      allow read, list: if isOwner('system_admin') || isOwner('system_cron') || isAdmin();
+      allow write: if isOwner('system_admin') || isOwner('system_cron') || isAdmin();
     }
 
     // =========================================================================
@@ -227,31 +294,95 @@ service cloud.firestore {
     match /users/{userId}/profile/{infoDoc} {
       allow read: if isOwner(userId);
       allow delete: if isOwner(userId);
-      allow create, update: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidUserProfile(incoming());
     }
 
     // User Ledger transactions subcollection
     match /users/{userId}/ledger/{entryId} {
-      allow get: if isOwner(userId) && isValidId(entryId);
-      allow list: if isOwner(userId);
-      allow create, update: if isOwner(userId) && isValidId(entryId);
-      allow delete: if isOwner(userId) && isValidId(entryId);
+      allow get: if isOwner(userId) && isValidId(entryId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(entryId) && isSystemWriteAllowed() && isValidLedgerEntry(incoming());
+      allow delete: if isOwner(userId) && isValidId(entryId) && isSystemWriteAllowed();
     }
 
     // User Transactions duplicate index subcollection
     match /users/{userId}/transactions/{txId} {
-      allow get: if isOwner(userId) && isValidId(txId);
-      allow list: if isOwner(userId);
-      allow create, update: if isOwner(userId) && isValidId(txId);
-      allow delete: if isOwner(userId) && isValidId(txId);
+      allow get: if isOwner(userId) && isValidId(txId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(txId) && isSystemWriteAllowed() && isValidLedgerEntry(incoming());
+      allow delete: if isOwner(userId) && isValidId(txId) && isSystemWriteAllowed();
+    }
+
+    // User Gullak piggy bank entries subcollection
+    match /users/{userId}/gullakEntries/{entryId} {
+      allow get: if isOwner(userId) && isValidId(entryId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(entryId) && isSystemWriteAllowed() && isValidGullakEntry(incoming());
+      allow delete: if isOwner(userId) && isValidId(entryId) && isSystemWriteAllowed();
+    }
+
+    // User Savings Goals subcollection
+    match /users/{userId}/savingsGoals/{goalId} {
+      allow get: if isOwner(userId) && isValidId(goalId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(goalId) && isSystemWriteAllowed() && isValidSavingsGoal(incoming());
+      allow delete: if isOwner(userId) && isValidId(goalId) && isSystemWriteAllowed();
+    }
+
+    // User Customers subcollection
+    match /users/{userId}/customers/{customerId} {
+      allow get: if isOwner(userId) && isValidId(customerId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(customerId) && isSystemWriteAllowed() && isValidCustomer(incoming());
+      allow delete: if isOwner(userId) && isValidId(customerId) && isSystemWriteAllowed();
+    }
+
+    // User Investments subcollection
+    match /users/{userId}/investments/{investmentId} {
+      allow get: if isOwner(userId) && isValidId(investmentId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(investmentId) && isSystemWriteAllowed() && isValidInvestment(incoming());
+      allow delete: if isOwner(userId) && isValidId(investmentId) && isSystemWriteAllowed();
+    }
+
+    // User Generated Monthly Reports subcollection
+    match /users/{userId}/generatedReports/{reportId} {
+      allow get: if isOwner(userId) && isValidId(reportId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(reportId) && isSystemWriteAllowed() && isValidGeneratedReport(incoming());
+      allow delete: if isOwner(userId) && isValidId(reportId) && isSystemWriteAllowed();
+    }
+
+    // User Automation Rules subcollection
+    match /users/{userId}/automationRules/{ruleId} {
+      allow get: if isOwner(userId) && isValidId(ruleId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(ruleId) && isSystemWriteAllowed() && isValidAutomationRule(incoming());
+      allow delete: if isOwner(userId) && isValidId(ruleId) && isSystemWriteAllowed();
+    }
+
+    // User Finance Habits subcollection
+    match /users/{userId}/financeHabits/{habitId} {
+      allow get: if isOwner(userId) && isValidId(habitId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(habitId) && isSystemWriteAllowed() && isValidFinanceHabit(incoming());
+      allow delete: if isOwner(userId) && isValidId(habitId) && isSystemWriteAllowed();
+    }
+
+    // User Reminder History logs subcollection
+    match /users/{userId}/reminderHistory/{logId} {
+      allow get: if isOwner(userId) && isValidId(logId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(logId) && isSystemWriteAllowed() && isValidReminderHistoryLog(incoming());
+      allow delete: if isOwner(userId) && isValidId(logId) && isSystemWriteAllowed();
     }
 
     // User App state subcollection
     match /users/{userId}/app/{stateDoc} {
-      allow get: if isOwner(userId) && isValidId(stateDoc);
-      allow list: if isOwner(userId);
-      allow create, update: if isOwner(userId) && isValidId(stateDoc);
-      allow delete: if isOwner(userId) && isValidId(stateDoc);
+      allow get: if isOwner(userId) && isValidId(stateDoc) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(stateDoc) && isSystemWriteAllowed() && isValidAppState(incoming());
+      allow delete: if isOwner(userId) && isValidId(stateDoc) && isSystemWriteAllowed();
     }
 
     // User Encrypted Backups metadata subcollection
@@ -340,10 +471,12 @@ service cloud.firestore {
       allow write: if isOwner(userId) && isValidId(settingDoc) && isSystemWriteAllowed();
     }
 
-    // Fallback protection for any deeply nested user documents
-    match /users/{userId}/{allSubPaths=**} {
-      allow read: if isOwner(userId) && isSystemReadAllowed();
-      allow write: if isOwner(userId) && isSystemWriteAllowed();
+    // User Smart Financial Profile summary subcollection
+    match /users/{userId}/financialProfile/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId) && isSystemReadAllowed();
+      allow list: if isOwner(userId) && isSystemReadAllowed();
+      allow create, update: if isOwner(userId) && isValidId(docId) && isSystemWriteAllowed();
+      allow delete: if isOwner(userId) && isValidId(docId) && isSystemWriteAllowed();
     }
 
     // =========================================================================
@@ -459,22 +592,13 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // QR CODE LOGIN SESSIONS (SECURE TEMPORARY SESSIONS)
+    // QR CODE LOGIN SESSIONS (SESSION-ID SCOPED, NO COLLECTION LISTING)
     // =========================================================================
     match /qr_login_sessions/{sessionId} {
-      allow read, create, update, delete: if true;
-    }
-
-    match /qr_sessions/{sessionId} {
-      allow read, create, update, delete: if true;
-    }
-
-    match /qrLoginSessions/{sessionId} {
-      allow read, create, update, delete: if true;
-    }
-
-    match /auth_sessions/{sessionId} {
-      allow read, create, update, delete: if true;
+      allow get: if isValidId(sessionId);
+      allow list: if false;
+      allow create, update: if isValidId(sessionId);
+      allow delete: if isAdmin();
     }
   }
 }

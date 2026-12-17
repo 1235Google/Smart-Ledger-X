@@ -9,6 +9,7 @@ import EnterpriseCard from '../components/ui/EnterpriseCard';
 import CountUp from '../components/ui/CountUp';
 import AnimatedButton from '../components/ui/AnimatedButton';
 import DataStateGuard from '../components/ui/DataStateGuard';
+import { isActivePendingTransaction, roundCurrency } from '../lib/financeMath';
 
 type DateFilter = 'today' | 'week' | 'month' | 'lastMonth' | 'year' | 'all';
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6'];
@@ -81,16 +82,20 @@ export default function Analytics() {
     let pendingAmount = 0;
     
     filteredTransactions.forEach(t => {
-      if (t.type === 'received') income += t.amount;
-      if (t.type === 'sent') expenses += t.amount;
-      if (t.type === 'pending' && t.status === 'pending') pendingAmount += t.amount;
+      if (t.type === 'received') income += Number(t.amount) || 0;
+      if (t.type === 'sent') expenses += Number(t.amount) || 0;
+      if (isActivePendingTransaction(t)) pendingAmount += Number(t.amount) || 0;
     });
 
+    const rIncome = roundCurrency(income);
+    const rExpenses = roundCurrency(expenses);
+    const rPending = roundCurrency(pendingAmount);
+
     return {
-      income,
-      expenses,
-      netSavings: income - expenses,
-      pendingAmount,
+      income: rIncome,
+      expenses: rExpenses,
+      netSavings: roundCurrency(rIncome - rExpenses),
+      pendingAmount: rPending,
       totalTxCount: filteredTransactions.length
     };
   }, [filteredTransactions]);

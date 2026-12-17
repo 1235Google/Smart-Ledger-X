@@ -10,6 +10,7 @@
         "photoURL": { "type": "string" },
         "businessName": { "type": "string" },
         "mobile": { "type": "string" },
+        "moneyGoal": { "type": "number" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       }
@@ -22,14 +23,174 @@
         "id": { "type": "string" },
         "amount": { "type": "number" },
         "type": { "type": "string" },
+        "personName": { "type": "string" },
         "partyName": { "type": "string" },
         "date": { "type": "string" },
+        "dueDate": { "type": "string" },
         "category": { "type": "string" },
         "status": { "type": "string" },
         "paymentMode": { "type": "string" },
+        "purpose": { "type": "string" },
+        "reason": { "type": "string" },
         "notes": { "type": "string" },
         "userId": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "string" },
+        "version": { "type": "number" },
+        "idempotencyKey": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "GullakEntry": {
+      "title": "GullakEntry",
+      "description": "Piggy bank allocation or withdrawal entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "amount": { "type": "number" },
+        "direction": { "type": "string", "enum": ["credit", "debit"] },
+        "operation": { "type": "string" },
+        "type": { "type": "string" },
+        "date": { "type": "string" },
+        "note": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "amount", "date", "type"]
+    },
+    "SavingsGoal": {
+      "title": "SavingsGoal",
+      "description": "User financial savings goal",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "targetAmount": { "type": "number" },
+        "savedAmount": { "type": "number" },
+        "deadline": { "type": "string" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name", "targetAmount", "savedAmount", "createdAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Saved ledger counterparty/contact record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "notes": { "type": "string" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name", "createdAt"]
+    },
+    "Investment": {
+      "title": "Investment",
+      "description": "User tracked investment asset",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "type": { "type": "string" },
+        "investedAmount": { "type": "number" },
+        "currentValue": { "type": "number" },
+        "date": { "type": "string" },
+        "version": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name", "type", "investedAmount", "currentValue", "date"]
+    },
+    "GeneratedReport": {
+      "title": "GeneratedReport",
+      "description": "Generated monthly financial report record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "month": { "type": "string" },
+        "dateRange": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "version": { "type": "number" },
+        "fileName": { "type": "string" },
+        "status": { "type": "string" },
+        "totalReceived": { "type": "number" },
+        "totalPending": { "type": "number" },
+        "netBalance": { "type": "number" },
+        "totalTransactions": { "type": "number" },
+        "deliveryMethod": { "type": "string" }
+      },
+      "required": ["id", "month", "createdAt", "fileName", "status"]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "User-defined recurring or conditional ledger automation rule",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "trigger": { "type": "string" },
+        "conditionValue": { "type": "number" },
+        "action": { "type": "string" },
+        "targetGoalId": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "version": { "type": "number" }
+      },
+      "required": ["id", "name", "trigger", "action", "enabled"]
+    },
+    "FinanceHabit": {
+      "title": "FinanceHabit",
+      "description": "User recurring financial habit tracker",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "targetAmount": { "type": "number" },
+        "frequency": { "type": "string" },
+        "streak": { "type": "number" },
+        "lastCompleted": { "type": "string" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "version": { "type": "number" }
+      },
+      "required": ["id", "title", "frequency", "active"]
+    },
+    "ReminderHistoryLog": {
+      "title": "ReminderHistoryLog",
+      "description": "Audit log for payment reminders sent to counterparties",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "transactionId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "phoneNumber": { "type": "string" },
+        "channel": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "version": { "type": "number" }
+      },
+      "required": ["id", "transactionId", "customerName", "channel", "status", "timestamp"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Global application availability and maintenance configuration",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["normal", "readonly", "maintenance"] },
+        "reason": { "type": "string" },
+        "changedBy": { "type": "string" },
+        "autoRestore": { "type": "boolean" }
       }
     },
     "AppState": {
@@ -231,6 +392,17 @@
         "executedBy": { "type": "string" },
         "serverTimestampMs": { "type": "number" }
       }
+    },
+    "FinancialProfile": {
+      "title": "FinancialProfile",
+      "description": "Computed smart financial health summary synced for the user",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "healthScore": { "type": "number" },
+        "savingsRate": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -245,6 +417,38 @@
     "/users/{uid}/transactions/{transactionId}": {
       "schema": "LedgerEntry",
       "description": "User transaction records"
+    },
+    "/users/{uid}/gullakEntries/{entryId}": {
+      "schema": "GullakEntry",
+      "description": "User Gullak piggy bank allocation and withdrawal entries"
+    },
+    "/users/{uid}/savingsGoals/{goalId}": {
+      "schema": "SavingsGoal",
+      "description": "User savings goals and progress targets"
+    },
+    "/users/{uid}/customers/{customerId}": {
+      "schema": "Customer",
+      "description": "User customer and party contacts"
+    },
+    "/users/{uid}/investments/{investmentId}": {
+      "schema": "Investment",
+      "description": "User investment portfolio records"
+    },
+    "/users/{uid}/generatedReports/{reportId}": {
+      "schema": "GeneratedReport",
+      "description": "User generated monthly report history"
+    },
+    "/users/{uid}/automationRules/{ruleId}": {
+      "schema": "AutomationRule",
+      "description": "User automated ledger rules"
+    },
+    "/users/{uid}/financeHabits/{habitId}": {
+      "schema": "FinanceHabit",
+      "description": "User financial habit tracking records"
+    },
+    "/users/{uid}/reminderHistory/{logId}": {
+      "schema": "ReminderHistoryLog",
+      "description": "User payment reminder audit logs"
     },
     "/users/{uid}/app/state": {
       "schema": "AppState",
@@ -281,6 +485,10 @@
     "/users/{uid}/settings/notifications": {
       "schema": "NotificationSettings",
       "description": "User notification configuration preferences"
+    },
+    "/users/{uid}/financialProfile/{docId}": {
+      "schema": "FinancialProfile",
+      "description": "User smart financial health profile summary"
     },
     "/notifications/{notificationId}": {
       "schema": "Notification",
